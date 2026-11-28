@@ -15,14 +15,6 @@ const FILTERS: { key: Filter; label: string; states: JobState[] | null }[] = [
 
 type Item = { kind: "job"; job: JobRow } | { kind: "array"; id: number; jobs: JobRow[] };
 
-type Sort = "newest" | "status" | "provider";
-const SORTS: { key: Sort; label: string }[] = [
-  { key: "newest", label: "Newest first" },
-  { key: "status", label: "By status" },
-  { key: "provider", label: "By provider" },
-];
-const SORT_KEY = "compute.jobs.sort";
-
 /** Status order: what's happening now, then what's coming, then what went wrong, then the rest. */
 const STATE_ORDER: JobState[] = [
   "running",
@@ -38,25 +30,8 @@ const STATE_ORDER: JobState[] = [
   "succeeded",
 ];
 
-const itemJobs = (it: Item) => (it.kind === "job" ? [it.job] : it.jobs);
 /** An array's state is its most pressing task's: running if any runs, else waiting, failed... */
 const arrayState = (jobs: JobRow[]) => STATE_ORDER[Math.min(...jobs.map((j) => STATE_ORDER.indexOf(j.state)))]!;
-const stateRank = (it: Item) => STATE_ORDER.indexOf(arrayState(itemJobs(it)));
-/** The backend's name; an array spread over several sorts by its first task's. */
-const provider = (it: Item) => itemJobs(it).find((j) => j.backend)?.backend ?? null;
-
-/** Sorted copy of `items` (newest first within a status or provider; unplaced jobs last). */
-function sortItems(items: Item[], sort: Sort): Item[] {
-  if (sort === "newest") return items;
-  const by =
-    sort === "status"
-      ? (a: Item, b: Item) => stateRank(a) - stateRank(b)
-      : (a: Item, b: Item) => {
-          const [pa, pb] = [provider(a), provider(b)];
-          return pa === pb ? 0 : pa === null ? 1 : pb === null ? -1 : pa.localeCompare(pb);
-        };
-  return [...items].sort(by); // stable: keeps newest first within each group
-}
 
 function group(jobs: JobRow[]): Item[] {
   const items: Item[] = [];
@@ -164,14 +139,6 @@ export function JobList({ jobs, backends, now }: { jobs: JobRow[]; backends: Bac
   const filter: Filter = chosen ?? (anyActive || jobs.length === 0 ? "active" : "recent");
   const setFilter = setChosen;
   const [query, setQuery] = useState("");
-  const [sort, setSortState] = useState<Sort>(() => {
-    const saved = localStorage.getItem(SORT_KEY);
-    return SORTS.some((x) => x.key === saved) ? (saved as Sort) : "newest";
-  });
-  const setSort = (v: Sort) => {
-    setSortState(v);
-    localStorage.setItem(SORT_KEY, v);
-  };
   // Provider, status, user and date filters picked from the search box's suggestions.
   const [chips, setChips] = useState<Chip[]>([]);
   const q = query.trim();
@@ -189,8 +156,8 @@ export function JobList({ jobs, backends, now }: { jobs: JobRow[]; backends: Bac
     const f = FILTERS.find((x) => x.key === filter)!;
     if (f.states) list = list.filter((j) => f.states!.includes(j.state));
     else if (filter === "recent") list = list.slice(0, 100);
-    return sortItems(group(list), sort);
-  }, [jobs, filter, q, search.data, all.data, needAll, chips, now, sort]);
+    return group(list);
+  }, [jobs, filter, q, search.data, all.data, needAll, chips, now]);
 
   const count = (key: Filter, states: JobState[] | null) =>
     key === "all" ? (all.data?.length ?? null) : states ? jobs.filter((j) => states.includes(j.state)).length : null;
@@ -209,13 +176,6 @@ export function JobList({ jobs, backends, now }: { jobs: JobRow[]; backends: Bac
             );
           })}
         </div>
-        <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label="Sort jobs">
-          {SORTS.map((x) => (
-            <option key={x.key} value={x.key}>
-              {x.label}
-            </option>
-          ))}
-        </select>
         <JobSearch
           query={query}
           setQuery={setQuery}

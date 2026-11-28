@@ -518,7 +518,9 @@ input[type="search"] {
 /* Jobs search: filter chips and the text input share one box; suggestions drop down below it. */
 .search {
   position: relative;
-  width: min(26rem, 100%);
+  flex: 1 1 30rem;
+  min-width: 0;
+  max-width: 48rem;
 }
 
 .search-box {
@@ -529,7 +531,7 @@ input[type="search"] {
   background: var(--raised);
   border: 1px solid var(--rule);
   border-radius: 6px;
-  padding: 0.2rem 0.3rem;
+  padding: 0.35rem 0.4rem;
   cursor: text;
 }
 
@@ -544,7 +546,7 @@ input[type="search"] {
   width: auto;
   border: 0;
   background: none;
-  padding: 0.2rem 0.3rem;
+  padding: 0.25rem 0.35rem;
   outline: none;
 }
 
@@ -1546,10 +1548,6 @@ header > .skel,
   .tabs button {
     padding-left: 0.6rem;
     padding-right: 0.6rem;
-  }
-  /* The sort menu keeps its full label; the search box takes the rest of the line. */
-  .jobs-bar select {
-    flex: none;
   }
   .top {
     gap: 0.5rem 1.25rem;
