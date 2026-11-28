@@ -180,23 +180,72 @@ button {
 
 /* ---------------------------------------------------------------- lanes */
 
-.spend {
+/* Status lines above the schedule: cloud spend, then temperatures. */
+.strips {
+  display: grid;
+  gap: 0.6rem;
+  margin-bottom: 1.25rem;
+}
+
+.strip {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 0.5rem 1.25rem;
-  margin-bottom: 1.25rem;
+  min-width: 0;
   font-size: 0.875rem;
   color: var(--graphite);
 }
 
-.spend-label {
+.strip-label {
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 7rem;
+}
+
+.strip > .skel {
+  display: inline-block;
+}
+
+/* One machine's readings: its name, then CPU/GPU temperatures coloured by how hot they run. */
+.temp-src {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.15rem 0.6rem;
+  min-width: 0;
+}
+
+.temp-src > a {
+  color: var(--ink);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.temp-src > a:hover {
+  text-decoration: underline;
+}
+
+.temp {
+  white-space: nowrap;
+}
+
+.temp b {
   font-weight: 600;
   color: var(--ink);
 }
 
-.spend > .skel {
-  display: inline-block;
+.temp-warm b {
+  color: var(--waiting);
+}
+
+.temp-hot b {
+  color: var(--failed);
+}
+
+.temp-hot b::after {
+  content: " hot";
+  font-weight: 700;
 }
 
 .row-cost {
@@ -204,21 +253,56 @@ button {
 }
 
 .lanes {
-  position: relative;
-  padding-top: 1.5rem;
   margin-bottom: 2rem;
 }
 
+/* The schedule scrolls sideways (trackpad, touch, shift+wheel, the arrows or the buttons);
+   lane names stay pinned at the left. */
+.lanes-scroll {
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+}
+
+.lanes-scroll:focus-visible {
+  outline-offset: -2px;
+}
+
+.lanes-inner {
+  position: relative;
+  min-width: 100%;
+}
+
+.lanes-head {
+  display: grid;
+  grid-template-columns: var(--lane-name) 1fr;
+  height: 1.9rem;
+}
+
+.lanes-nav {
+  position: sticky;
+  left: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 0.25rem;
+  background: var(--paper);
+}
+
+.btn.btn-small {
+  padding: 0 0.4rem;
+  font-size: 0.8125rem;
+  line-height: 1.5;
+}
+
 .lanes-axis {
-  position: absolute;
-  top: 0;
-  left: var(--lane-name);
-  right: 0;
-  height: 1.25rem;
+  position: relative;
 }
 
 .tick {
   position: absolute;
+  top: 0.35rem;
   transform: translateX(-50%);
   white-space: nowrap;
   font-size: 0.75rem;
@@ -227,7 +311,7 @@ button {
 
 .lanes-now {
   position: absolute;
-  top: 0;
+  top: 0.35rem;
   transform: translateX(-50%);
   font-size: 0.75rem;
   font-weight: 700;
@@ -247,9 +331,23 @@ button {
 }
 
 .lane-name {
+  position: sticky;
+  left: 0;
+  z-index: 5;
+  min-width: 0;
   padding: 0.55rem 1rem 0.55rem 0;
   display: flex;
   flex-direction: column;
+  align-items: flex-start;
+  background: var(--paper);
+  box-shadow: 1px 0 0 var(--rule);
+}
+
+.lane-name a {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .lane-name a {
@@ -267,9 +365,11 @@ button {
   background: repeating-linear-gradient(-45deg, transparent 0 6px, color-mix(in srgb, var(--rule) 45%, transparent) 6px 7px);
 }
 
+/* clip, not hidden: hidden would make each track its own scroller and stop the bar labels
+   sticking to the visible edge. */
 .lane-track {
   position: relative;
-  overflow: hidden;
+  overflow: clip;
 }
 
 .gridline,
@@ -294,12 +394,18 @@ button {
   font-size: 0.8125rem;
   line-height: 1.4rem;
   white-space: nowrap;
-  overflow: hidden;
+  overflow: clip;
   z-index: 1;
 }
 
+/* A bar that started off to the left keeps its name in view, just right of the lane names. */
 .bar > span {
+  position: sticky;
+  left: var(--lane-name);
   display: block;
+  width: fit-content;
+  /* Short enough to slide along the bar; a label as wide as its bar has nowhere to go. */
+  max-width: min(100%, 22rem);
   padding: 0 0.6rem;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -347,10 +453,7 @@ button {
 }
 
 .lane-more {
-  position: absolute;
-  right: 0.5rem;
-  bottom: 0.15rem;
-  z-index: 2;
+  margin-top: 0.15rem;
   font-size: 0.75rem;
   color: var(--graphite);
   cursor: pointer;
@@ -368,6 +471,7 @@ button {
 
 .tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.25rem;
 }
 
@@ -1268,19 +1372,60 @@ header > .skel,
     flex: 1 1 12rem;
     width: auto;
   }
-}
-
-.t-short {
-  display: none;
-}
-
-@media (max-width: 900px) {
-  .t-long,
-  .tick-odd {
-    display: none;
+  .tabs button {
+    padding-left: 0.6rem;
+    padding-right: 0.6rem;
   }
-  .t-short {
-    display: inline;
+  .jobs-bar select {
+    flex: 1 1 8rem;
+    min-width: 0;
+  }
+  .top {
+    gap: 0.5rem 1.25rem;
+  }
+  .who {
+    margin-left: 0;
+  }
+  .strip-label {
+    min-width: 0;
+    flex-basis: 100%;
+  }
+  /* Meter readings wrap under the bar instead of being cut off. */
+  .meter-row .meter-text {
+    white-space: normal;
+    overflow: visible;
+  }
+  .panel-top .btn,
+  .actions .btn {
+    padding: 0.45rem 0.9rem;
+  }
+  /* GPU price lists: the spec column gives way first, so long names don't push the page wide. */
+  .hw-price-cols {
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto;
+  }
+  .hw-price-cols.hw-counts {
+    grid-template-columns: minmax(0, auto) minmax(0, 1fr) auto auto;
+  }
+  .hw-prices span {
+    overflow-wrap: anywhere;
+  }
+  .hw-group {
+    grid-template-columns: repeat(3, auto) 1fr;
+  }
+  .install {
+    flex-wrap: wrap;
+  }
+  .install code {
+    flex-basis: 100%;
+  }
+  .signin {
+    margin-top: 8vh;
+  }
+  .signin form {
+    flex-wrap: wrap;
+  }
+  .signin input {
+    flex-basis: 100%;
   }
 }
 
@@ -1361,6 +1506,27 @@ header > .skel,
   .row-when {
     grid-column: 3 / -1;
     grid-row: 3;
+  }
+  .row > * {
+    min-width: 0;
+  }
+  .row-started,
+  .row-when {
+    white-space: normal;
+  }
+}
+
+/* Phone width: when it started and where it is each get their own line. */
+@container (max-width: 30rem) {
+  .row-started {
+    grid-column: 2 / -1;
+  }
+  .row-when {
+    grid-column: 2 / -1;
+    grid-row: 4;
+  }
+  .row-started:empty {
+    display: none;
   }
 }
 /* ---------------------------------------------------------------- meters */

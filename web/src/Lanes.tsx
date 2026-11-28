@@ -1,17 +1,27 @@
-import { useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { BackendSummary, JobRow, QueuedJob } from "./api";
 import { ms, when, who } from "./util";
 
-/** "22:00", or "Tue 00:00" where a new day starts. */
-function tickLabel(t: number) {
+/** "22:00", or "Tue 00:00" where a new day starts ("Tue" alone when hours are narrow). */
+function tickLabel(t: number, wide: boolean) {
   const d = new Date(t);
   const hh = `${String(d.getHours()).padStart(2, "0")}:00`;
-  return d.getHours() === 0 ? `${d.toLocaleDateString(undefined, { weekday: "short" })} ${hh}` : hh;
+  if (d.getHours() !== 0) return hh;
+  const day = d.toLocaleDateString(undefined, { weekday: "short" });
+  return wide ? `${day} ${hh}` : day;
 }
 
-// The schedule: one lane per backend, from 2 h ago to 6 h ahead, with a now line.
-const BEFORE = 2 * 3600_000;
-const AFTER = 6 * 3600_000;
+// The schedule: one lane per backend with a now line, opening on 2 h ago to 6 h ahead and
+// scrolling sideways over the last day and as far ahead as anything is expected to run.
+const HOUR = 3600_000;
+const BEFORE = 2 * HOUR;
+const AFTER = 6 * HOUR;
+const HISTORY = 24 * HOUR;
+const MAX_AHEAD = 72 * HOUR;
+/** Narrowest an hour gets: enough for its label, so phones scroll instead of squeezing. */
+const MIN_HOUR_PX = 64;
+/** How far the Earlier/Later buttons move the view. */
+const STEP = 3 * HOUR;
 const MAX_ROWS = 5;
 
 type Bar = {
@@ -90,6 +100,26 @@ function extBar(q: QueuedJob, now: number): Ext | null {
   return { q, from, to, running };
 }
 
+/** Width of the schedule's visible track (the lanes minus their name column), kept current. */
+function useTrackWidth() {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const measure = () => {
+      const name = parseFloat(getComputedStyle(el).getPropertyValue("--lane-name")) || 0;
+      const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+      setWidth(Math.max(0, el.clientWidth - name * rem));
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  return { ref, width };
+}
+
 export function Lanes({
   jobs,
   backends,
@@ -109,133 +139,185 @@ export function Lanes({
       if (!n.delete(name)) n.add(name);
       return n;
     });
-  const start = now - BEFORE;
-  const end = now + AFTER;
-  const pct = (t: number) => ((Math.min(Math.max(t, start), end) - start) / (end - start)) * 100;
+
+  const { ref: scroller, width: view } = useTrackWidth();
+  // The default window fills the visible track; narrow screens keep hours readable and scroll.
+  const hourPx = Math.max(MIN_HOUR_PX, view / ((BEFORE + AFTER) / HOUR));
+  const bars = jobs.map((j) => barFor(j, now)).filter((b): b is Bar => b !== null);
+  const exts = Object.values(queues)
+    .flat()
+    .map((q) => extBar(q, now))
+    .filter((x): x is Ext => x !== null);
+  // Hour-aligned, so the track only shifts when the hour turns.
+  const start = Math.floor((now - HISTORY) / HOUR) * HOUR;
+  const lastEnd = Math.max(now + AFTER, ...bars.filter((b) => b.kind === "running" || b.kind === "waiting").map((b) => b.to), ...exts.map((x) => x.to));
+  const end = Math.ceil((Math.min(lastEnd, now + MAX_AHEAD) + HOUR / 2) / HOUR) * HOUR;
+  const trackPx = ((end - start) / HOUR) * hourPx;
+  const px = (t: number) => ((Math.min(Math.max(t, start), end) - start) / HOUR) * hourPx;
+  const nowPx = px(now);
+
+  // The time at the left edge of the visible track, kept across re-renders, resizes and the
+  // track's hourly shift. Starts 2 h before now.
+  const leftTime = useRef<number | null>(null);
+  const [atNow, setAtNow] = useState(true);
+  const home = () => now - BEFORE;
+  useLayoutEffect(() => {
+    const el = scroller.current;
+    if (!el || !view) return;
+    leftTime.current ??= home();
+    el.scrollLeft = ((leftTime.current - start) / HOUR) * hourPx;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [start, hourPx, view]);
+  const onScroll = () => {
+    const el = scroller.current;
+    if (!el) return;
+    leftTime.current = start + (el.scrollLeft / hourPx) * HOUR;
+    setAtNow(Math.abs(leftTime.current - home()) < HOUR / 2);
+  };
+  const scrollTo = (t: number) => scroller.current?.scrollTo({ left: ((t - start) / HOUR) * hourPx, behavior: "smooth" });
+  // Keep following now while the view sits at its home position.
+  useEffect(() => {
+    if (atNow && leftTime.current !== null && scroller.current) {
+      leftTime.current = home();
+      scroller.current.scrollLeft = ((leftTime.current - start) / HOUR) * hourPx;
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [now]);
 
   const byLane = new Map<string, Bar[]>();
   for (const b of backends) byLane.set(b.name, []);
-  for (const j of jobs) {
-    const bar = barFor(j, now);
-    if (!bar || bar.to < start || bar.from > end) continue;
-    const lane = j.backend ?? "not placed yet";
+  for (const bar of bars) {
+    if (bar.to < start || bar.from > end) continue;
+    const lane = bar.job.backend ?? "not placed yet";
     if (!byLane.has(lane)) byLane.set(lane, []);
     byLane.get(lane)!.push(bar);
   }
 
   const ticks: number[] = [];
-  for (let t = Math.ceil(start / 3600_000) * 3600_000; t <= end; t += 3600_000) ticks.push(t);
+  for (let t = start; t <= end; t += HOUR) ticks.push(t);
 
   return (
-    <section className="lanes" aria-label="Schedule, two hours back to six hours ahead">
-      <div className="lanes-axis" aria-hidden="true">
-        {ticks
-          .filter((t) => Math.abs(pct(t) - pct(now)) > 7)
-          .map((t) => (
-            <span
-              key={t}
-              className={`tick${new Date(t).getHours() % 2 ? " tick-odd" : ""}${pct(t) > 93 ? " tick-end" : pct(t) < 5 ? " tick-start" : ""}`}
-              style={{ left: `${pct(t)}%` }}
-            >
-              <span className="t-long">{tickLabel(t)}</span>
-              <span className="t-short">{String(new Date(t).getHours()).padStart(2, "0")}:00</span>
-            </span>
-          ))}
-      </div>
-      {[...byLane.entries()].map(([name, bars]) => {
-        const backend = backends.find((b) => b.name === name);
-        const past = bars.filter((b) => b.kind === "done" || b.kind === "failed");
-        const ext = (queues[name] ?? []).map((q) => extBar(q, now)).filter((x): x is Ext => x !== null && x.to >= start && x.from <= end);
-        // Rows of compute's own active jobs, then rows of the user's other Slurm jobs.
-        const rows: (Bar | Ext)[][] = [...pack(bars.filter((b) => b.kind === "running" || b.kind === "waiting")), ...pack(ext)];
-        const open = expanded.has(name);
-        const visible = open ? rows : rows.slice(0, MAX_ROWS);
-        const hidden = rows.slice(MAX_ROWS).reduce((n, r) => n + r.length, 0);
-        // Finished jobs take a thin strip at the top; active bars sit below it.
-        const offset = past.length ? 1.1 : 0.25;
-        return (
-          <div key={name} className={`lane${backend && !backend.enabled ? " lane-off" : ""}`}>
-            <div className="lane-name">
-              <a href="#/backends">{name}</a>
-              <span>{laneNote(backend, bars)}</span>
-              {ext.length > 0 && (
-                <span>
-                  {ext.length} of yours outside compute
-                </span>
-              )}
+    <section className="lanes" aria-label="Schedule">
+      <div className="lanes-scroll" ref={scroller} onScroll={onScroll} tabIndex={0} aria-label="Schedule, scrolls sideways to earlier and later times">
+        <div className="lanes-inner" style={{ width: `calc(var(--lane-name) + ${trackPx}px)` }}>
+          <div className="lanes-head">
+            <div className="lanes-nav">
+              <button className="btn btn-small" onClick={() => scrollTo((leftTime.current ?? home()) - STEP)} aria-label="Earlier" title="Earlier">
+                ‹
+              </button>
+              <button className="btn btn-small" onClick={() => scrollTo(home())} disabled={atNow}>
+                Now
+              </button>
+              <button className="btn btn-small" onClick={() => scrollTo((leftTime.current ?? home()) + STEP)} aria-label="Later" title="Later">
+                ›
+              </button>
             </div>
-            <div className="lane-track" style={{ minHeight: `${Math.max(1, visible.length) * 1.75 + offset + (hidden > 0 ? 1.25 : 0.25)}rem` }}>
-              {ticks.map((t) => (
-                <span key={t} className="gridline" style={{ left: `${pct(t)}%` }} />
-              ))}
-              <span className="nowline" style={{ left: `${pct(now)}%` }} />
-              {past.map((b) => {
-                const left = pct(b.from);
-                return (
-                  <a
-                    key={b.job.id}
-                    href={`#/jobs/${b.job.id}`}
-                    className={`bar bar-past bar-${b.kind}`}
-                    style={{ left: `${left}%`, width: `${Math.max(0, pct(b.to) - left)}%` }}
-                    title={`#${b.job.id} ${b.job.title}\nfrom ${who(b.job.submitted_by)}, ${b.job.state}, ${when(b.job, now)}`}
-                    aria-label={`job ${b.job.id}, ${b.job.state}`}
-                  />
-                );
-              })}
-              {visible.map((row, r) =>
-                row.map((b) => {
-                  if ("q" in b) {
-                    const x = b;
-                    const left = pct(x.from);
-                    const width = Math.max(0.6, pct(x.to) - left);
-                    const gres = x.q.gres ? `, ${x.q.gres.replace("gres/", "")}` : "";
-                    return (
-                      <span
-                        key={`s${x.q.slurm_id}`}
-                        className={`bar bar-external${x.running ? " bar-ext-running" : ""}`}
-                        style={{ left: `${left}%`, width: `${width}%`, top: `${r * 1.75 + offset}rem` }}
-                        title={`Slurm ${x.q.slurm_id} ${x.q.name} (not from compute)\n${x.q.state}${gres}${x.running ? "" : `, ${x.q.reason}`}`}
-                      >
-                        {width > 2.5 && <span>{x.q.name}</span>}
-                      </span>
-                    );
-                  }
-                  const left = pct(b.from);
-                  const width = Math.max(0.6, pct(b.to) - left);
-                  const elapsed = b.split !== undefined ? ((pct(b.split) - left) / width) * 100 : 0;
-                  return (
-                    <a
-                      key={b.job.id}
-                      href={`#/jobs/${b.job.id}`}
-                      className={`bar bar-${b.kind}`}
-                      style={{
-                        left: `${left}%`,
-                        width: `${width}%`,
-                        top: `${r * 1.75 + offset}rem`,
-                        ...(b.split !== undefined ? { ["--elapsed" as string]: `${Math.max(0, Math.min(100, elapsed))}%` } : {}),
-                      }}
-                      title={`#${b.job.id} ${b.job.title}\nfrom ${who(b.job.submitted_by)}, ${b.job.state}, ${when(b.job, now)}`}
-                    >
-                      {width > 2.5 && (
-                        <span>
-                          <span className="id">{b.job.id}</span> {b.job.title}
-                        </span>
-                      )}
-                    </a>
-                  );
-                }),
-              )}
-              {hidden > 0 && (
-                <button className="lane-more link" onClick={() => toggle(name)} aria-expanded={open}>
-                  {open ? "Show fewer" : `${hidden} more`}
-                </button>
-              )}
+            <div className="lanes-axis" aria-hidden="true">
+              {ticks
+                .filter((t) => Math.abs(px(t) - nowPx) > 36)
+                .map((t) => (
+                  <span
+                    key={t}
+                    className={`tick${px(t) > trackPx - 24 ? " tick-end" : px(t) < 24 ? " tick-start" : ""}`}
+                    style={{ left: `${px(t)}px` }}
+                  >
+                    {tickLabel(t, hourPx >= 90)}
+                  </span>
+                ))}
+              <span className="lanes-now" style={{ left: `${nowPx}px` }}>
+                now
+              </span>
             </div>
           </div>
-        );
-      })}
-      <div className="lanes-now" style={{ left: `calc(var(--lane-name) + (100% - var(--lane-name)) * ${pct(now) / 100})` }}>
-        now
+          {[...byLane.entries()].map(([name, laneBars]) => {
+            const backend = backends.find((b) => b.name === name);
+            const past = laneBars.filter((b) => b.kind === "done" || b.kind === "failed");
+            const ext = (queues[name] ?? []).map((q) => extBar(q, now)).filter((x): x is Ext => x !== null && x.to >= start && x.from <= end);
+            // Rows of compute's own active jobs, then rows of the user's other Slurm jobs.
+            const rows: (Bar | Ext)[][] = [...pack(laneBars.filter((b) => b.kind === "running" || b.kind === "waiting")), ...pack(ext)];
+            const open = expanded.has(name);
+            const visible = open ? rows : rows.slice(0, MAX_ROWS);
+            const hidden = rows.slice(MAX_ROWS).reduce((n, r) => n + r.length, 0);
+            // Finished jobs take a thin strip at the top; active bars sit below it.
+            const offset = past.length ? 1.1 : 0.25;
+            return (
+              <div key={name} className={`lane${backend && !backend.enabled ? " lane-off" : ""}`}>
+                <div className="lane-name">
+                  <a href="#/backends">{name}</a>
+                  <span>{laneNote(backend, laneBars)}</span>
+                  {ext.length > 0 && <span>{ext.length} of yours outside compute</span>}
+                  {(hidden > 0 || open) && rows.length > MAX_ROWS && (
+                    <button className="lane-more link" onClick={() => toggle(name)} aria-expanded={open}>
+                      {open ? "Show fewer" : `${hidden} more`}
+                    </button>
+                  )}
+                </div>
+                <div className="lane-track" style={{ minHeight: `${Math.max(1, visible.length) * 1.75 + offset + 0.25}rem` }}>
+                  {ticks.map((t) => (
+                    <span key={t} className="gridline" style={{ left: `${px(t)}px` }} />
+                  ))}
+                  <span className="nowline" style={{ left: `${nowPx}px` }} />
+                  {past.map((b) => {
+                    const left = px(b.from);
+                    return (
+                      <a
+                        key={b.job.id}
+                        href={`#/jobs/${b.job.id}`}
+                        className={`bar bar-past bar-${b.kind}`}
+                        style={{ left: `${left}px`, width: `${Math.max(0, px(b.to) - left)}px` }}
+                        title={`#${b.job.id} ${b.job.title}\nfrom ${who(b.job.submitted_by)}, ${b.job.state}, ${when(b.job, now)}`}
+                        aria-label={`job ${b.job.id}, ${b.job.state}`}
+                      />
+                    );
+                  })}
+                  {visible.map((row, r) =>
+                    row.map((b) => {
+                      if ("q" in b) {
+                        const x = b;
+                        const left = px(x.from);
+                        const width = Math.max(8, px(x.to) - left);
+                        const gres = x.q.gres ? `, ${x.q.gres.replace("gres/", "")}` : "";
+                        return (
+                          <span
+                            key={`s${x.q.slurm_id}`}
+                            className={`bar bar-external${x.running ? " bar-ext-running" : ""}`}
+                            style={{ left: `${left}px`, width: `${width}px`, top: `${r * 1.75 + offset}rem` }}
+                            title={`Slurm ${x.q.slurm_id} ${x.q.name} (not from compute)\n${x.q.state}${gres}${x.running ? "" : `, ${x.q.reason}`}`}
+                          >
+                            {width > 40 && <span>{x.q.name}</span>}
+                          </span>
+                        );
+                      }
+                      const left = px(b.from);
+                      const width = Math.max(8, px(b.to) - left);
+                      const elapsed = b.split !== undefined ? ((px(b.split) - left) / width) * 100 : 0;
+                      return (
+                        <a
+                          key={b.job.id}
+                          href={`#/jobs/${b.job.id}`}
+                          className={`bar bar-${b.kind}`}
+                          style={{
+                            left: `${left}px`,
+                            width: `${width}px`,
+                            top: `${r * 1.75 + offset}rem`,
+                            ...(b.split !== undefined ? { ["--elapsed" as string]: `${Math.max(0, Math.min(100, elapsed))}%` } : {}),
+                          }}
+                          title={`#${b.job.id} ${b.job.title}\nfrom ${who(b.job.submitted_by)}, ${b.job.state}, ${when(b.job, now)}`}
+                        >
+                          {width > 40 && (
+                            <span>
+                              <span className="id">{b.job.id}</span> {b.job.title}
+                            </span>
+                          )}
+                        </a>
+                      );
+                    }),
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
       </div>
     </section>
   );

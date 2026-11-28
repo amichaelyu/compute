@@ -75,6 +75,14 @@ export interface BackendSummary {
   runtimes?: string[];
 }
 
+/** A local host's sensors (`availability.temperature`): the hottest CPU sensor on Linux; on
+ * macOS, how far thermal throttling holds the CPU (100 = full speed). */
+export interface Temperature {
+  cpu_c: number | null;
+  cpu_speed_limit_pct: number | null;
+  gpus: { index: number; temp_c: number }[];
+}
+
 export interface BackendDetail extends Omit<BackendSummary, "hardware" | "active_jobs"> {
   last_error: string | null;
   hardware: Record<string, unknown> | null;
@@ -236,6 +244,8 @@ export interface GpuSample {
   mem_used_mb: number | null;
   mem_total_mb: number | null;
   power_w: number | null;
+  /** Missing from samples written by runners older than temperature support. */
+  temp_c?: number | null;
 }
 export interface Sample {
   t: number;

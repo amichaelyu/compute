@@ -1,7 +1,8 @@
 import { Fragment, useState } from "react";
 import type { ReactNode } from "react";
-import { ApiError, type BackendDetail, disableBackend, enableBackend, getBackend, listBackends } from "./api";
+import { ApiError, type BackendDetail, type Temperature, disableBackend, enableBackend, getBackend, listBackends } from "./api";
 import { Meter } from "./Meter";
+import { Readings, hostReadings } from "./Temps";
 import { ago, clock, label, ms, usePoll } from "./util";
 
 /** Renders the daemon's hardware/availability objects as a readable list. */
@@ -231,6 +232,14 @@ function availabilityRows(b: BackendDetail): Rows | null {
     const free = num(a.disk_free_gb ?? NaN);
     if (Number.isFinite(total) && Number.isFinite(free))
       rows.push(["Disk", <Meter used={total - free} total={total} text={`${Math.round(free)} GB free of ${Math.round(total)}`} />]);
+    const temps = a.temperature ? hostReadings(a.temperature as Temperature) : [];
+    if (temps.length)
+      rows.push([
+        "Temperature",
+        <span className="temp-src">
+          <Readings readings={temps} />
+        </span>,
+      ]);
     return rows;
   }
   if (b.kind !== "slurm") {

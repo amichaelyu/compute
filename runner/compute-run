@@ -344,11 +344,11 @@ sample_metrics() {
     ids=""
     [ -n "${CUDA_VISIBLE_DEVICES:-}" ] && ids="-i $CUDA_VISIBLE_DEVICES"
     # shellcheck disable=SC2086
-    gpus=$(nvidia-smi $ids --query-gpu=index,utilization.gpu,memory.used,memory.total,power.draw \
+    gpus=$(nvidia-smi $ids --query-gpu=index,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu \
         --format=csv,noheader,nounits 2>/dev/null \
       | awk -F', *' 'function num(x) { return (x ~ /^[0-9.]+$/) ? x : "null" }
-          { printf "%s{\"index\":%s,\"util_pct\":%s,\"mem_used_mb\":%s,\"mem_total_mb\":%s,\"power_w\":%s}",
-            (NR > 1 ? "," : ""), num($1), num($2), num($3), num($4), num($5) }')
+          { printf "%s{\"index\":%s,\"util_pct\":%s,\"mem_used_mb\":%s,\"mem_total_mb\":%s,\"power_w\":%s,\"temp_c\":%s}",
+            (NR > 1 ? "," : ""), num($1), num($2), num($3), num($4), num($5), num($6) }')
   fi
   disk=$(df -k "$jobdir" 2>/dev/null | awk 'NR == 2 {printf "%.1f", $4 / 1048576}')
   printf '{"t":%s,"cpu_pct":%s,"rss_mb":%s,"gpus":[%s],"disk_free_gb":%s,"host":"%s"}\n' \

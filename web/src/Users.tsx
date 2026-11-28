@@ -433,13 +433,6 @@ export function Users() {
       </section>
       <section>
         <h2>People with access</h2>
-        <p className="muted">
-          Owners can do everything. Everyone else is a guest: their jobs run sandboxed in a container, they can't use
-          others' secrets unless you share them, and they can only cancel or read their own jobs. Access sets which
-          backends each person may use (by default owners all, guests the free ones), caps their spend per paid backend,
-          and shares secrets (such as a Hugging Face token) with a guest. Removing someone
-          signs them out at once.
-        </p>
         {error && !data && <p className="error">{errorText(error)}</p>}
         <ul className="user-list" aria-busy={!data}>
           {!data && !error

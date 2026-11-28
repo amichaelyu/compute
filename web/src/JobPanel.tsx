@@ -216,7 +216,7 @@ function Usage({ job }: { job: Job }) {
         <div key={g.index}>
           <dt>GPU {g.index}</dt>
           <dd>
-            <Meter tone="gpu" used={g.util_pct ?? 0} total={100} text={`${g.util_pct ?? "?"}%, ${gb(g.mem_used_mb ?? 0)} of ${gb(g.mem_total_mb ?? 0)}${g.power_w != null ? `, ${Math.round(g.power_w)} W` : ""}`} />
+            <Meter tone="gpu" used={g.util_pct ?? 0} total={100} text={`${g.util_pct ?? "?"}%, ${gb(g.mem_used_mb ?? 0)} of ${gb(g.mem_total_mb ?? 0)}${g.power_w != null ? `, ${Math.round(g.power_w)} W` : ""}${g.temp_c != null ? `, ${g.temp_c} °C` : ""}`} />
           </dd>
         </div>
       ))}

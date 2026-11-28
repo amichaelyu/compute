@@ -53,6 +53,48 @@ if command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
 fi
 "#;
 
+/// Temperatures, one `key=value` per line: `cpu_c` (the hottest CPU sensor, Linux), `gpu<i>_c`
+/// (nvidia-smi) and, on macOS, which has no unprivileged CPU sensor, `cpu_speed_limit` (the
+/// percent of full speed thermal throttling allows).
+const TEMPS: &str = r#"if [ "$(uname -s)" = Darwin ]; then
+  # pmset lists CPU_Speed_Limit only once macOS has throttled; no entry means full speed.
+  pmset -g therm 2>/dev/null | awk -F'= *' '/CPU_Speed_Limit/ {l = $2} END {if (NR) print "cpu_speed_limit=" (l == "" ? 100 : l)}'
+else
+  cpu=$(for h in /sys/class/hwmon/hwmon*; do
+    case "$(cat "$h/name" 2>/dev/null)" in (coretemp|k10temp|zenpower|cpu_thermal|soc_thermal) cat "$h"/temp*_input 2>/dev/null ;; esac
+  done | sort -n | tail -n1)
+  [ -z "$cpu" ] && cpu=$(for z in /sys/class/thermal/thermal_zone*; do
+    case "$(cat "$z/type" 2>/dev/null)" in (*x86_pkg*|*cpu*|*CPU*|*soc*) cat "$z/temp" 2>/dev/null ;; esac
+  done | sort -n | tail -n1)
+  [ -n "$cpu" ] && echo "cpu_c=$((cpu / 1000))"
+fi
+if command -v nvidia-smi >/dev/null 2>&1; then
+  nvidia-smi --query-gpu=index,temperature.gpu --format=csv,noheader,nounits 2>/dev/null |
+    awk -F', *' '$2 ~ /^[0-9]+$/ {print "gpu" $1 "_c=" $2}'
+fi
+"#;
+
+/// `{"cpu_c", "cpu_speed_limit_pct", "gpus": [{"index", "temp_c"}]}` from [`TEMPS`]' output, or
+/// null when the host has no sensor we can read.
+fn parse_temps(text: &str) -> serde_json::Value {
+    let kv = parse_kv(text);
+    let mut gpus: Vec<(i64, i64)> = kv
+        .iter()
+        .filter_map(|(k, v)| Some((k.strip_prefix("gpu")?.strip_suffix("_c")?.parse().ok()?, v.as_i64()?)))
+        .collect();
+    gpus.sort();
+    let cpu = kv.get("cpu_c").and_then(|v| v.as_i64());
+    let limit = kv.get("cpu_speed_limit").and_then(|v| v.as_i64());
+    if cpu.is_none() && limit.is_none() && gpus.is_empty() {
+        return serde_json::Value::Null;
+    }
+    json!({
+        "cpu_c": cpu,
+        "cpu_speed_limit_pct": limit,
+        "gpus": gpus.iter().map(|(i, t)| json!({"index": i, "temp_c": t})).collect::<Vec<_>>(),
+    })
+}
+
 pub fn parse_kv(text: &str) -> serde_json::Map<String, serde_json::Value> {
     let mut m = serde_json::Map::new();
     for line in text.lines() {
@@ -295,11 +337,13 @@ impl Backend for LocalBackend {
             .run(&format!(
                 "uptime | sed 's/.*load average[s]*: //'\n\
                  (nproc 2>/dev/null || sysctl -n hw.ncpu)\n\
-                 df -k {root} | awk 'NR==2 {{print $2, $4}}'"
+                 df -k {root} | awk 'NR==2 {{print $2, $4}}'\n\
+                 echo TEMPS\n{TEMPS}"
             ))
             .await?
             .text();
-        let mut lines = out.lines();
+        let (head, temps) = out.split_once("TEMPS").unwrap_or((&out, ""));
+        let mut lines = head.lines();
         let load = lines.next().unwrap_or("").trim().to_string();
         let cores: u32 = lines.next().and_then(|l| l.trim().parse().ok()).unwrap_or(0);
         let disk: Vec<u64> = lines.next().unwrap_or("").split_whitespace().filter_map(|x| x.parse().ok()).collect();
@@ -310,6 +354,7 @@ impl Backend for LocalBackend {
             "cores": cores,
             "disk_total_gb": disk.first().map(|k| *k as f64 / 1_048_576.0),
             "disk_free_gb": disk.get(1).map(|k| *k as f64 / 1_048_576.0),
+            "temperature": parse_temps(temps),
         }))
     }
 

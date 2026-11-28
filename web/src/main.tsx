@@ -4,6 +4,7 @@ import { ApiError, type QueuedJob, getQueue, listBackends, listWorkingJobs, toke
 import { Backends } from "./Backends";
 import { JobList } from "./JobList";
 import { Spend } from "./Spend";
+import { Temps } from "./Temps";
 import { JobPanel } from "./JobPanel";
 import { Lanes } from "./Lanes";
 import { SignIn } from "./SignIn";
@@ -101,7 +102,10 @@ function App() {
           <Users />
         ) : (
           <>
-            <Spend />
+            <div className="strips">
+              <Spend />
+              <Temps backends={backends.data ?? []} jobs={jobs.data ?? []} />
+            </div>
             <Lanes jobs={jobs.data ?? []} backends={backends.data ?? []} queues={queues.data ?? {}} now={now} />
             <JobList jobs={jobs.data ?? []} now={now} />
           </>

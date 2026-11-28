@@ -8,8 +8,8 @@ const usd = (n: number) => `$${n.toFixed(2)}`;
 export function Spend() {
   const { data: b } = usePoll(getBudget, 30_000, []);
   return (
-    <section className="spend" aria-label="Cloud spend" aria-busy={!b}>
-      <span className="spend-label">Cloud</span>
+    <section className="strip spend" aria-label="Cloud spend" aria-busy={!b}>
+      <span className="strip-label">Cloud</span>
       {b ? (
         <>
           <Meter
@@ -17,7 +17,7 @@ export function Spend() {
             total={b.hourly_usd}
             text={`${usd(b.in_use_usd_per_hour)}/h of ${usd(b.hourly_usd)}/h in use`}
           />
-          <span className="spend-month">{usd(b.spent_this_month_usd)} spent this month</span>
+          <span className="strip-note">{usd(b.spent_this_month_usd)} spent this month</span>
         </>
       ) : (
         <>
