@@ -753,7 +753,7 @@ input[type="search"] {
   background: var(--raised);
   border-left: 1px solid var(--rule);
   overflow-y: auto;
-  padding: 1rem 1.5rem 2rem;
+  padding: 0 1.5rem 2rem;
   display: flex;
   flex-direction: column;
   gap: 1rem;
@@ -822,10 +822,17 @@ header > .skel,
   }
 }
 
+/* The panel's top bar stays put while the panel scrolls, so Close is always in reach. */
 .panel-top {
+  position: sticky;
+  top: 0;
+  z-index: 2;
   display: flex;
   justify-content: space-between;
   align-items: center;
+  margin-bottom: -0.5rem;
+  padding: 1rem 0 0.5rem;
+  background: var(--raised);
 }
 
 .panel-id {
@@ -1361,17 +1368,48 @@ header > .skel,
   .user-key {
     grid-column: 1 / -1;
   }
+  /* One block per backend: its checkbox and name, then the caps side by side, each under its
+     own label (the column headings are gone). */
+  .access-table,
+  .access-table tbody {
+    display: block;
+    width: 100%;
+  }
   .access-table thead {
     display: none;
   }
   .access-table tr {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 0.4rem 0.75rem;
-    padding: 0.35rem 0;
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    align-items: end;
+    gap: 0.3rem 0.75rem;
+    padding: 0.4rem 0;
   }
   .access-table td {
     padding: 0;
+  }
+  .access-table td:first-child,
+  .access-table .access-used {
+    grid-column: 1 / -1;
+  }
+  .access-table .access-free,
+  .access-table .access-none {
+    display: none;
+  }
+  .access-table td[data-label]::before {
+    content: attr(data-label);
+    display: block;
+    margin-bottom: 0.15rem;
+    font-size: 0.75rem;
+    color: var(--graphite);
+  }
+  .access-table .cap-input {
+    display: flex;
+  }
+  .access-table .cap-input input {
+    flex: 1;
+    width: auto;
+    min-width: 0;
   }
 }
 
@@ -1426,7 +1464,10 @@ header > .skel,
     overflow: hidden;
   }
   .panel {
-    padding: 0.75rem 1rem calc(2rem + env(safe-area-inset-bottom));
+    padding: 0 1rem calc(2rem + env(safe-area-inset-bottom));
+  }
+  .panel-top {
+    padding-top: 0.75rem;
     overscroll-behavior: contain;
   }
   /* Aligned GPU price columns once the lists wrap under each other. */
@@ -1466,6 +1507,26 @@ header > .skel,
   .suggest li {
     padding: 0.6rem 0.7rem;
   }
+  .btn {
+    min-height: 2.25rem;
+  }
+  .btn.btn-small {
+    min-height: 2rem;
+    min-width: 1.75rem;
+  }
+  .lanes-head {
+    height: 2.6rem;
+  }
+  .who .link,
+  .backend-console {
+    padding: 0.4rem 0;
+  }
+  .temp-src > a {
+    padding: 0.2rem 0;
+  }
+  .lane-name a {
+    padding: 0.2rem 0;
+  }
 }
 
 @media (max-width: 600px) {
@@ -1486,19 +1547,38 @@ header > .skel,
     padding-left: 0.6rem;
     padding-right: 0.6rem;
   }
+  /* The sort menu keeps its full label; the search box takes the rest of the line. */
   .jobs-bar select {
-    flex: 1 1 8rem;
-    min-width: 0;
+    flex: none;
   }
   .top {
     gap: 0.5rem 1.25rem;
   }
-  .who {
-    margin-left: 0;
+  /* Status lines: the label in a column as wide as the lane names, readings beside it. */
+  .strip {
+    display: grid;
+    grid-template-columns: var(--lane-name) minmax(0, 1fr);
+    align-items: baseline;
+    gap: 0.2rem 0;
+  }
+  .strip > :not(.strip-label) {
+    grid-column: 2;
   }
   .strip-label {
     min-width: 0;
-    flex-basis: 100%;
+  }
+  .strip .meter {
+    width: 5rem;
+  }
+  .backends {
+    gap: 2rem;
+  }
+  .backend-console {
+    margin-left: 0;
+  }
+  .backend-cols {
+    gap: 1.25rem;
+    margin-top: 0.75rem;
   }
   /* Meter readings wrap under the bar instead of being cut off. */
   .meter-row .meter-text {
@@ -1525,8 +1605,11 @@ header > .skel,
   .install {
     flex-wrap: wrap;
   }
+  /* The whole command stays readable: it wraps instead of scrolling inside the box. */
   .install code {
     flex-basis: 100%;
+    white-space: normal;
+    word-break: break-all;
   }
   .signin {
     margin-top: 8vh;
@@ -1626,16 +1709,59 @@ header > .skel,
   }
 }
 
-/* Phone width: when it started and where it is each get their own line. */
+/* Phone width, three lines per job:
+     2079  Title, up to two lines
+     runpod  alice              ● running
+     running for 2 h            $4.10 so far
+   The start time is in the job panel ("ago" and "running for" already say when). */
 @container (max-width: 30rem) {
-  .row-started {
-    grid-column: 2 / -1;
+  .row {
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    column-gap: 0.75rem;
+    row-gap: 0.15rem;
+    padding: 0.7rem 0.25rem;
+  }
+  .row-name {
+    grid-column: 1 / -1;
+    grid-row: 1;
+  }
+  .row-id {
+    flex: 0 0 auto;
+    margin-right: 0.75rem;
+  }
+  .row:not(.row-array) .row-title {
+    white-space: normal;
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+  }
+  .row-array .row-title {
+    white-space: normal;
+  }
+  .row > .state {
+    grid-column: 4;
+    grid-row: 2;
+    justify-self: end;
+  }
+  .row-backend {
+    grid-column: 1;
+    grid-row: 2;
+  }
+  .row-who {
+    grid-column: 2;
+    grid-row: 2;
   }
   .row-when {
-    grid-column: 2 / -1;
-    grid-row: 4;
+    grid-column: 1 / 4;
+    grid-row: 3;
   }
-  .row-started:empty {
+  .row-cost {
+    grid-column: 4;
+    grid-row: 3;
+    justify-self: end;
+  }
+  .row-started {
     display: none;
   }
 }

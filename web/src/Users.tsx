@@ -254,19 +254,19 @@ function AccessEditor({
                 </td>
                 {b.paid ? (
                   <>
-                    <td>
+                    <td data-label="Max per hour">
                       <CapInput value={c.h} onChange={(v) => set("h", v)} label={`${b.name} max per hour`} disabled={!on} />
                     </td>
-                    <td>
+                    <td data-label="Max per month">
                       <CapInput value={c.m} onChange={(v) => set("m", v)} label={`${b.name} max per month`} disabled={!on} />
                     </td>
-                    <td className="small muted">
-                      {used ? `${usd(used.spent_this_month_usd)} spent` : "—"}
+                    <td className="small muted access-used">
+                      {used ? `${usd(used.spent_this_month_usd)} spent` : <span className="access-none">—</span>}
                       {used && used.in_use_usd_per_hour > 0 && `, ${usd(used.in_use_usd_per_hour)}/h now`}
                     </td>
                   </>
                 ) : (
-                  <td colSpan={3} className="small muted">
+                  <td colSpan={3} className="small muted access-free">
                     Free
                   </td>
                 )}

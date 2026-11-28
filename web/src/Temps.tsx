@@ -15,22 +15,22 @@ const MAX_JOBS = 8;
 
 /** One reading for a machine's GPUs: each one when there are two at most, else the range. */
 function gpuReadings(gpus: { index: number; temp_c: number }[]): Reading[] {
-  if (gpus.length <= 2) return gpus.map((g) => ({ name: `GPU ${g.index}`, text: `${g.temp_c} °C`, tone: tone("gpu", g.temp_c) }));
+  if (gpus.length <= 2) return gpus.map((g) => ({ name: `GPU ${g.index}`, text: `${g.temp_c}\u00a0°C`, tone: tone("gpu", g.temp_c) }));
   const ts = gpus.map((g) => g.temp_c);
   const [lo, hi] = [Math.min(...ts), Math.max(...ts)];
   return [
     {
       name: `${gpus.length} GPUs`,
-      text: lo === hi ? `${hi} °C` : `${lo}–${hi} °C`,
+      text: lo === hi ? `${hi}\u00a0°C` : `${lo}–${hi}\u00a0°C`,
       tone: tone("gpu", hi),
-      title: gpus.map((g) => `GPU ${g.index}: ${g.temp_c} °C`).join("\n"),
+      title: gpus.map((g) => `GPU ${g.index}: ${g.temp_c}\u00a0°C`).join("\n"),
     },
   ];
 }
 
 export function hostReadings(t: Temperature): Reading[] {
   const out: Reading[] = [];
-  if (t.cpu_c != null) out.push({ name: "CPU", text: `${t.cpu_c} °C`, tone: tone("cpu", t.cpu_c) });
+  if (t.cpu_c != null) out.push({ name: "CPU", text: `${t.cpu_c}\u00a0°C`, tone: tone("cpu", t.cpu_c) });
   else if (t.cpu_speed_limit_pct != null) {
     const limit = t.cpu_speed_limit_pct;
     out.push({
