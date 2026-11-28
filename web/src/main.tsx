@@ -107,7 +107,7 @@ function App() {
               <Temps backends={backends.data ?? []} jobs={jobs.data ?? []} />
             </div>
             <Lanes jobs={jobs.data ?? []} backends={backends.data ?? []} queues={queues.data ?? {}} now={now} />
-            <JobList jobs={jobs.data ?? []} now={now} />
+            <JobList jobs={jobs.data ?? []} backends={backends.data ?? []} now={now} />
           </>
         )}
       </main>

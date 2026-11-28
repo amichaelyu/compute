@@ -515,6 +515,109 @@ input[type="search"] {
   width: min(22rem, 100%);
 }
 
+/* Jobs search: filter chips and the text input share one box; suggestions drop down below it. */
+.search {
+  position: relative;
+  width: min(26rem, 100%);
+}
+
+.search-box {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.3rem;
+  background: var(--raised);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  padding: 0.2rem 0.3rem;
+  cursor: text;
+}
+
+.search-box:focus-within {
+  outline: 2px solid var(--focus);
+  outline-offset: -1px;
+}
+
+.search-box input[type="search"] {
+  flex: 1 1 8rem;
+  min-width: 6rem;
+  width: auto;
+  border: 0;
+  background: none;
+  padding: 0.2rem 0.3rem;
+  outline: none;
+}
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  max-width: 100%;
+  padding: 0.1rem 0.15rem 0.1rem 0.5rem;
+  border: 1px solid var(--rule);
+  border-radius: 999px;
+  background: var(--paper);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.chip button {
+  border: 0;
+  background: none;
+  color: var(--graphite);
+  font: inherit;
+  line-height: 1;
+  padding: 0.1rem 0.35rem;
+  border-radius: 999px;
+  cursor: pointer;
+}
+
+.chip button:hover {
+  color: var(--ink);
+  background: var(--rule);
+}
+
+.chip-kind {
+  color: var(--graphite);
+  font-size: 0.8em;
+}
+
+.suggest {
+  position: absolute;
+  z-index: 20;
+  top: calc(100% + 0.25rem);
+  left: 0;
+  right: 0;
+  margin: 0;
+  padding: 0.25rem 0;
+  list-style: none;
+  background: var(--raised);
+  border: 1px solid var(--rule);
+  border-radius: 6px;
+  box-shadow: 0 6px 18px rgb(0 0 0 / 0.15);
+}
+
+.suggest li {
+  display: flex;
+  align-items: baseline;
+  gap: 0.6rem;
+  padding: 0.35rem 0.7rem;
+  cursor: pointer;
+}
+
+.suggest li .chip-kind {
+  min-width: 4.5rem;
+}
+
+.suggest li .muted {
+  margin-left: auto;
+}
+
+.suggest li[aria-selected="true"] {
+  background: var(--paper);
+}
+
 /* Columns sized to their content and shared by every row (subgrid), with the spare width spread
    evenly between them instead of all after the title. */
 .rows {
@@ -1357,6 +1460,12 @@ header > .skel,
   .tabs button {
     padding: 0.45rem 0.85rem;
   }
+  .chip button {
+    padding: 0.3rem 0.5rem;
+  }
+  .suggest li {
+    padding: 0.6rem 0.7rem;
+  }
 }
 
 @media (max-width: 600px) {
@@ -1368,9 +1477,10 @@ header > .skel,
   .jobs-bar {
     gap: 0.75rem;
   }
-  .jobs-bar input[type="search"] {
-    flex: 1 1 12rem;
+  .jobs-bar .search {
+    flex: 1 1 100%;
     width: auto;
+    min-width: 0;
   }
   .tabs button {
     padding-left: 0.6rem;

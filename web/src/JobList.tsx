@@ -1,5 +1,6 @@
 import { useMemo, useState } from "react";
-import { ACTIVE, type JobRow, type JobState, PROBLEM, listAllJobs, listJobs } from "./api";
+import { ACTIVE, type BackendSummary, type JobRow, type JobState, PROBLEM, listAllJobs, listJobs } from "./api";
+import { type Chip, JobSearch, chipsMatch } from "./JobSearch";
 import { State } from "./State";
 import { dateClock, ms, usePoll, when, who } from "./util";
 
@@ -157,7 +158,7 @@ function ArrayRows({ id, jobs, now }: { id: number; jobs: JobRow[]; now: number 
   );
 }
 
-export function JobList({ jobs, now }: { jobs: JobRow[]; now: number }) {
+export function JobList({ jobs, backends, now }: { jobs: JobRow[]; backends: BackendSummary[]; now: number }) {
   const [chosen, setChosen] = useState<Filter | null>(null);
   const anyActive = jobs.some((j) => ACTIVE.includes(j.state));
   const filter: Filter = chosen ?? (anyActive || jobs.length === 0 ? "active" : "recent");
@@ -171,22 +172,25 @@ export function JobList({ jobs, now }: { jobs: JobRow[]; now: number }) {
     setSortState(v);
     localStorage.setItem(SORT_KEY, v);
   };
-  // "" is everyone; otherwise only jobs this person submitted.
-  const [person, setPerson] = useState("");
+  // Provider, status, user and date filters picked from the search box's suggestions.
+  const [chips, setChips] = useState<Chip[]>([]);
   const q = query.trim();
   // Searching asks the daemon, so older jobs beyond the loaded window are found too.
   const search = usePoll(() => (q ? listJobs({ q, limit: 1000 }) : Promise.resolve(null)), 10_000, [q]);
-  // Every job ever, loaded only while the All tab is open.
-  const all = usePoll(() => (filter === "all" ? listAllJobs() : Promise.resolve(null)), 30_000, [filter]);
+  // Every job ever, loaded only while the All tab is open or a filter chip could reach past the
+  // loaded window.
+  const needAll = filter === "all" || chips.length > 0;
+  const all = usePoll(() => (needAll ? listAllJobs() : Promise.resolve(null)), 30_000, [needAll]);
 
   const people = useMemo(() => [...new Set([...jobs, ...(all.data ?? [])].map((j) => j.submitted_by))].sort(), [jobs, all.data]);
   const shown = useMemo(() => {
-    const mine = (list: JobRow[]) => (person ? list.filter((j) => j.submitted_by === person) : list);
-    if (filter === "all" && !q) return sortItems(group(mine(all.data ?? jobs)), sort);
-    const base = mine(q && search.data ? search.data : jobs);
+    let list = q && search.data ? search.data : needAll ? (all.data ?? jobs) : jobs;
+    if (chips.length) list = list.filter((j) => chipsMatch(chips, j, now));
     const f = FILTERS.find((x) => x.key === filter)!;
-    return sortItems(group(f.states ? base.filter((j) => f.states!.includes(j.state)) : filter === "all" ? base : base.slice(0, 100)), sort);
-  }, [jobs, filter, q, search.data, all.data, person, sort]);
+    if (f.states) list = list.filter((j) => f.states!.includes(j.state));
+    else if (filter === "recent") list = list.slice(0, 100);
+    return sortItems(group(list), sort);
+  }, [jobs, filter, q, search.data, all.data, needAll, chips, now, sort]);
 
   const count = (key: Filter, states: JobState[] | null) =>
     key === "all" ? (all.data?.length ?? null) : states ? jobs.filter((j) => states.includes(j.state)).length : null;
@@ -205,16 +209,6 @@ export function JobList({ jobs, now }: { jobs: JobRow[]; now: number }) {
             );
           })}
         </div>
-        {people.length > 1 && (
-          <select value={person} onChange={(e) => setPerson(e.target.value)} aria-label="Whose jobs">
-            <option value="">Everyone</option>
-            {people.map((p) => (
-              <option key={p} value={p}>
-                {who(p)}
-              </option>
-            ))}
-          </select>
-        )}
         <select value={sort} onChange={(e) => setSort(e.target.value as Sort)} aria-label="Sort jobs">
           {SORTS.map((x) => (
             <option key={x.key} value={x.key}>
@@ -222,12 +216,17 @@ export function JobList({ jobs, now }: { jobs: JobRow[]; now: number }) {
             </option>
           ))}
         </select>
-        <input
-          type="search"
-          placeholder="Search titles and descriptions"
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          aria-label="Search jobs"
+        <JobSearch
+          query={query}
+          setQuery={setQuery}
+          chips={chips}
+          setChips={setChips}
+          // A status filter reaches past the tab's own states, so show it across all jobs.
+          onPick={(c) => c.kind === "state" && setFilter("all")}
+          backends={backends}
+          jobs={all.data ?? jobs}
+          people={people}
+          now={now}
         />
       </div>
       <div className="rows">
