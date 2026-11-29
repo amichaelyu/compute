@@ -256,7 +256,8 @@ full time limit, so a long `time` uses up more of it (a job with no `time`: its 
 running job is never stopped by one, even if it finishes past it.
 
 RunPod also rents CPU-only pods: a job with `"gpus": 0` gets the cheapest pod with at least its
-`cpus` and `mem_gb` (one node only; Lambda and Modal take GPU jobs only). A CPU job goes there only
+`cpus` and `mem_gb` (one node only, at most 15 GB `disk_gb`: RunPod caps a CPU pod's disk at 20 GB
+with the image on it; Lambda and Modal take GPU jobs only). A CPU job goes there only
 when its `backends` list names it, e.g. `"backends": ["runpod"]` with `max_cost_usd`; otherwise it
 stays on the free backends even if RunPod could start it sooner.
 
