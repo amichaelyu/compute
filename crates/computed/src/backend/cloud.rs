@@ -912,6 +912,13 @@ impl Backend for Cloud {
         };
         let fitting: Vec<&Offer> = offers.iter().filter(|o| offer_fits(o, job)).collect();
         if fitting.is_empty() {
+            let disk_gb = r.disk_mb.div_ceil(1024);
+            if let Some(max) = offers.iter().filter(|o| o.disk_gb > 0 && u64::from(o.disk_gb) < disk_gb).map(|o| o.disk_gb).max()
+                && offers.iter().any(|o| offer_fits(o, &Job { resources: crate::model::Resources { disk_mb: 0, ..r.clone() }, ..job.clone() }))
+            {
+                let what = if r.gpus == 0 { "CPU machines" } else { "the machines that fit" };
+                return Quote::no(format!("disk_gb {disk_gb}; {} {what} have at most {max} GB for the job; lower disk_gb", b.cfg.name), true);
+            }
             let want = r.gpu_type.clone().map(|t| format!(" {t}")).unwrap_or_default();
             return Quote::no(format!("no{want} offer with {} GPU(s) per node", r.gpus), true);
         }
@@ -1452,6 +1459,10 @@ pub struct RunPod {
 }
 
 const RUNPOD: &str = "https://api.runpod.io/v2";
+/// RunPod caps a CPU pod's container disk at 20 GB and refuses pod volumes on CPU pods.
+const RUNPOD_CPU_DISK_GB: u32 = 20;
+/// What a CPU pod leaves the job after the image and system (offered as its `disk_gb`).
+const RUNPOD_CPU_JOB_DISK_GB: u32 = 15;
 /// A pod RUNNING this long with no public ssh address won't get one (e.g. no public IP).
 const RUNPOD_NO_SSH_AFTER: Duration = Duration::from_secs(180);
 
@@ -1555,7 +1566,7 @@ impl RunPod {
                         usd_per_hour: per_vcpu * f64::from(n),
                         available,
                         region: None,
-                        disk_gb: 0,
+                        disk_gb: RUNPOD_CPU_JOB_DISK_GB,
                     });
                 }
                 n *= 2;
@@ -1697,8 +1708,9 @@ impl Provider for RunPod {
             return Ok(Instance { provider_id: id, name: req.name.clone(), job_id: req.job.id, cluster: true, node_count: req.nodes, nodes: Vec::new(), created_at: now, deadline, offer: req.offer.clone() });
         }
         if req.offer.gpus == 0 {
-            // CPU pods: secure cloud only; memory follows from the flavor.
+            // CPU pods: secure cloud only; memory follows from the flavor, disk is capped.
             body["cloud"] = "SECURE".into();
+            body["disk"] = RUNPOD_CPU_DISK_GB.into();
             body["cpu"] = json!({"id": req.offer.id, "vcpuCount": req.offer.cpus});
         } else {
             body["cloud"] = self.tier.clone().into();
