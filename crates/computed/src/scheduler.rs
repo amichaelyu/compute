@@ -1139,6 +1139,9 @@ impl Scheduler {
                 Quote::no(format!("your key may not use {name}; ask the network's owner"), true)
             } else if b.is_paid() && job.spec.max_cost_usd.is_none() {
                 Quote::no("paid backend; set max_cost_usd to allow it", true)
+            } else if b.is_paid() && job.resources.gpus == 0 && job.backends.is_none() {
+                // A CPU job rents a cloud machine only when asked to, never just to start sooner.
+                Quote::no(format!("CPU-only job; list {name} in `backends` to rent a CPU machine there"), true)
             } else if !b.is_paid() && job.resources.no_time_limit {
                 Quote::no("no time limit given, so only paid backends (where max_cost_usd bounds it) may run it; set resources.time", true)
             } else if !self.enabled(&name)?.0 {

@@ -256,10 +256,9 @@ full time limit, so a long `time` uses up more of it (a job with no `time`: its 
 running job is never stopped by one, even if it finishes past it.
 
 RunPod also rents CPU-only pods: a job with `"gpus": 0` gets the cheapest pod with at least its
-`cpus` and `mem_gb` (one node only; Lambda and Modal take GPU jobs only). With `max_cost_usd` set,
-a CPU job goes wherever it starts first (a free backend if both start within the same minute), so
-list `"backends": ["runpod"]` to send it there on purpose, or leave `max_cost_usd` out to keep it
-off paid backends.
+`cpus` and `mem_gb` (one node only; Lambda and Modal take GPU jobs only). A CPU job goes there only
+when its `backends` list names it, e.g. `"backends": ["runpod"]` with `max_cost_usd`; otherwise it
+stays on the free backends even if RunPod could start it sooner.
 
 1. Send the request with `"max_cost_usd": 5` through `compute submit --dry-run`. The response has `quote_id`,
    `backend`, `estimated_cost_usd` (null when a free backend wins), `cheapest_paid_option` and
