@@ -241,8 +241,8 @@ A failed build ends the job as `failed` with a reason starting `build_failed:`.
 ### 3d. Paid cloud backends
 
 Backends with `"paid": true` (`compute backends --json`) cost money. They only take jobs that set
-`max_cost_usd`, run GPU jobs in a container (`container`, or the backend's default image), and
-count against an hourly limit: the running cloud instances together may cost at most
+`max_cost_usd`, run in a container (`container`, or the backend's default image), and count
+against an hourly limit: the running cloud instances together may cost at most
 `hourly_usd` per hour (`compute budget` shows the limit and what's in use). A paid job whose
 rate doesn't fit yet waits in the queue until instances finish.
 
@@ -254,6 +254,12 @@ cap waits, and its reason names the cap. The monthly cap counts running and plac
 full time limit, so a long `time` uses up more of it (a job with no `time`: its whole
 `max_cost_usd`). Caps only decide whether a job starts: a
 running job is never stopped by one, even if it finishes past it.
+
+RunPod also rents CPU-only pods: a job with `"gpus": 0` gets the cheapest pod with at least its
+`cpus` and `mem_gb` (one node only; Lambda and Modal take GPU jobs only). With `max_cost_usd` set,
+a CPU job goes wherever it starts first (a free backend if both start within the same minute), so
+list `"backends": ["runpod"]` to send it there on purpose, or leave `max_cost_usd` out to keep it
+off paid backends.
 
 1. Send the request with `"max_cost_usd": 5` through `compute submit --dry-run`. The response has `quote_id`,
    `backend`, `estimated_cost_usd` (null when a free backend wins), `cheapest_paid_option` and

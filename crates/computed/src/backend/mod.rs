@@ -158,6 +158,10 @@ pub trait Backend: Send + Sync {
     fn is_paid(&self) -> bool {
         false
     }
+    /// Whether a paid cloud also rents CPU-only machines (RunPod CPU pods).
+    fn cpu_jobs(&self) -> bool {
+        false
+    }
     async fn probe(&self) -> Result<Probe>;
     async fn quote(&self, job: &Job, active: &[Alloc]) -> Quote;
     /// Puts the snapshot, runner and job files on the backend.

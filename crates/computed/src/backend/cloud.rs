@@ -842,6 +842,10 @@ impl Backend for Cloud {
         true
     }
 
+    fn cpu_jobs(&self) -> bool {
+        self.0.provider.cpu_pods()
+    }
+
     async fn probe(&self) -> Result<Probe> {
         let b = &self.0;
         let offers = b.provider.offers(&Need::any_gpu()).await?;

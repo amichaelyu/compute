@@ -6,7 +6,7 @@ places each one on the backend that can start it soonest:
 - **Slurm clusters**: jobs go in with `sbatch`, shaped with `sbatch --test-only` to start earliest.
 - **Machines**: macOS or Linux hosts; jobs run directly or in Docker, within a CPU/memory share.
 - **GPU clouds** (RunPod, Lambda, Modal): one instance per job, only after a price quote and within
-  an hourly budget. Leftover instances are swept.
+  an hourly budget. RunPod also rents CPU-only pods. Leftover instances are swept.
 
 The daemon runs on a small always-on coordinator, reaches backends over Rex or ssh, and keeps each
 job's state, logs and outputs. Jobs can depend on each other, read versioned datasets, and run in

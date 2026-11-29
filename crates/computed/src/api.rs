@@ -1508,6 +1508,7 @@ async fn backend_summary(s: &AppState, name: &str) -> ApiResult<Value> {
             c.gpu_type.as_deref().unwrap_or("GPU"),
             c.slurm.as_ref().map(|s| s.cpu_partition.as_str()).unwrap_or("")
         ),
+        (k, _) if b.cpu_jobs() => format!("{} GPU and CPU cloud (paid, per job), up to {} node(s) (CPU-only: 1)", k.as_str(), c.max_nodes),
         (k, _) => format!("{} GPU cloud (paid, per job), up to {} node(s)", k.as_str(), c.max_nodes),
     };
     Ok(json!({
