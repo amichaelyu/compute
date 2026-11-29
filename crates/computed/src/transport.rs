@@ -303,7 +303,12 @@ pub async fn ensure_rex_session(label: &str) -> Result<()> {
         .map(|v| json_has_label(&v, "compute"))
         .unwrap_or_else(|| list.contains("\"compute\""));
     if !exists {
-        rex(&["-S", label, "new", "compute"]).await?;
+        // A session outlives its tabs, so close the shell `rex new` opens; tunnels and jobs don't need it.
+        let out = rex(&["-S", label, "new", "compute", "--json"]).await?;
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap_or_default();
+        if let (Some(s), Some(w)) = (v["session_id"].as_str(), v["window_id"].as_str()) {
+            let _ = rex(&["-S", label, "window", "close", "-s", s, w]).await;
+        }
     }
     Ok(())
 }
