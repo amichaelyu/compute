@@ -100,8 +100,10 @@ enum Cmd {
         timeout: u64,
     },
     /// Edit a waiting or queued job (a running one: only its time limit, e.g.
-    /// '{"resources": {"time": "6h"}}'): a JSON file, "-" for stdin, or inline JSON with only
-    /// the fields to change, e.g. '{"resources": {"gpu_type": "H100"}}'
+    /// '{"resources": {"time": "6h"}}', or an adopted one's run, '{"adopted": {"gpus": [0, 1],
+    /// "running_while": "kill -0 1234", "log": "/path/to/run.log"}}', any of the three):
+    /// a JSON file, "-" for stdin, or inline JSON with only the fields to change, e.g.
+    /// '{"resources": {"gpu_type": "H100"}}'
     Edit {
         id: i64,
         /// The changes: title, description, resources {cpus, mem_gb, gpus, gpu_type, disk_gb, time, regions}, backends, priority, max_cost_usd
@@ -215,7 +217,9 @@ enum Cmd {
     /// Follow a run on a RunPod/Lambda instance launched outside compute: logs, cost, and
     /// outputs copied plus the instance torn down when it ends. A JSON file, "-" or inline JSON:
     /// {"backend", "instance_id", "title", "running_while": "pgrep -f train.py", "log": "~/train.log",
-    /// "outputs": "~/out", "exit_code_file"?, "terminate"? (default true), "time"?, "max_cost_usd"?}
+    /// "outputs": "~/out", "exit_code_file"?, "terminate"? (default true), "time"?, "max_cost_usd"?,
+    /// "gpus"? (the GPU indices the run uses, e.g. [0, 1, 2, 3]: runs sharing an instance each
+    /// count their share of it, and it is torn down when the last one ends)}
     Adopt { spec: String },
     /// Cloud spend this month
     Budget,

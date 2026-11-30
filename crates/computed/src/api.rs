@@ -20,7 +20,7 @@ use chrono::{DateTime, NaiveTime, SecondsFormat, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::BufReader;
@@ -1243,6 +1243,17 @@ struct JobEdit {
     priority: Option<i64>,
     #[serde(default, deserialize_with = "present")]
     max_cost_usd: Option<Option<f64>>,
+    /// A running adopted job: which run on the instance it follows.
+    adopted: Option<AdoptedEdit>,
+}
+
+/// A running adopted job's run: the GPUs it uses, how to tell it still runs, its log.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptedEdit {
+    gpus: Option<Vec<u32>>,
+    running_while: Option<String>,
+    log: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1411,6 +1422,13 @@ async fn edit_job(
 /// cap. The backend moves the runner's limit and the instance's deadlines.
 async fn edit_running(s: &AppState, sess: &Session, job: &Job, edit: &JobEdit) -> ApiResult<Json<Value>> {
     let refuse = |m: String| ApiError::new(StatusCode::CONFLICT, "not_editable", m, "a running job's resources.time (and max_cost_usd) can change, nothing else");
+    if let Some(a) = &edit.adopted {
+        let alone = edit.description.is_none() && edit.resources.is_none() && edit.backends.is_none() && edit.priority.is_none() && edit.max_cost_usd.is_none();
+        if !alone {
+            return Err(refuse("change `adopted` in an edit of its own (a new `title` may go with it)".into()));
+        }
+        return edit_adopted(s, sess, job, a, edit.title.as_deref()).await;
+    }
     let r = edit.resources.as_ref();
     let other = edit.title.is_some()
         || edit.description.is_some()
@@ -1489,6 +1507,61 @@ async fn edit_running(s: &AppState, sess: &Session, job: &Job, edit: &JobEdit) -
     let mut v = job_view(&s.tz, &j, false, sess);
     add_people(s, &j, &mut v, &mut HashMap::new())?;
     v["estimated_cost_usd"] = cost.into();
+    Ok(Json(v))
+}
+
+/// Changes which run a running adopted job follows: the GPUs it uses (its resources and price
+/// become its share of the instance from now on; what it cost so far stays), the check that it
+/// still runs, its log, and the job's title.
+async fn edit_adopted(s: &AppState, sess: &Session, job: &Job, a: &AdoptedEdit, title: Option<&str>) -> ApiResult<Json<Value>> {
+    sess.require_not_guest("edit adopted jobs")?;
+    let mut handle = job.handle.clone().unwrap_or(Value::Null);
+    if handle.get("adopted").is_none() {
+        return Err(ApiError::new(StatusCode::CONFLICT, "not_editable", format!("job {} isn't adopted", job.id), "`adopted` is for jobs made with compute adopt"));
+    }
+    if let Some(rw) = &a.running_while {
+        if rw.trim().is_empty() || rw.len() > 1000 {
+            return Err(ApiError::bad_request("`running_while` must be a shell command (1-1000 characters)", "e.g. \"kill -0 12345\": succeeds while the run goes on"));
+        }
+        handle["adopted"]["running_while"] = json!(rw);
+    }
+    if let Some(log) = &a.log {
+        if !log.starts_with('/') || log.contains('\n') || log.len() > 500 {
+            return Err(ApiError::bad_request("`log` must be an absolute path on the instance", ""));
+        }
+        handle["adopted"]["log"] = json!(log);
+    }
+    let title = title.map(|t| t.trim().chars().take(80).collect::<String>());
+    if title.as_deref() == Some("") {
+        return Err(ApiError::bad_request("`title` is empty", ""));
+    }
+    let mut share = None;
+    if let Some(gpus) = &a.gpus {
+        let sh = adopt_share(&handle["instance"]["offer"], Some(gpus))?;
+        adopt_gpus_free(s, handle["instance"]["provider_id"].as_str().unwrap_or_default(), job.id, Some(gpus))?;
+        handle["adopted"]["gpus"] = json!(gpus);
+        share = Some(sh);
+    }
+    if !s.sched.store.update_job_if(job.id, &[JobState::Running], crate::store::JobUpdate { handle: Some(Some(handle)), ..Default::default() })? {
+        return Err(ApiError::new(StatusCode::CONFLICT, "not_editable", format!("job {} ended meanwhile", job.id), ""));
+    }
+    if let Some(t) = &title {
+        s.sched.store.set_title(job.id, t)?;
+    }
+    if let Some(sh) = share {
+        let mut r = job.resources.clone();
+        r.gpus = sh.gpus;
+        r.cpus = sh.cpus;
+        r.mem_mb = sh.mem_mb;
+        s.sched.store.set_resources(job.id, &r)?;
+        if s.sched.store.open_cost(job.id)?.is_some() {
+            s.sched.store.cost_start(job.id, job.backend.as_deref().unwrap_or_default(), sh.usd_per_hour, Utc::now())?;
+        }
+    }
+    tracing::info!("job {}: adopted run changed by {} (gpus {:?}, running_while {:?}, log {:?})", job.id, sess.name, a.gpus, a.running_while, a.log);
+    let j = load_job(s, job.id)?;
+    let mut v = job_view(&s.tz, &j, false, sess);
+    add_people(s, &j, &mut v, &mut HashMap::new())?;
     Ok(Json(v))
 }
 
@@ -2680,6 +2753,57 @@ struct AdoptReq {
     terminate: Option<bool>,
     time: Option<String>,
     max_cost_usd: Option<f64>,
+    /// The instance's GPUs the run uses (`nvidia-smi` indices); absent: all of them.
+    gpus: Option<Vec<u32>>,
+}
+
+/// What an adopted run counts as: its GPUs and its share of the instance's CPUs, memory and
+/// price (all of them without `gpus`).
+struct AdoptShare {
+    gpus: u32,
+    cpus: u32,
+    mem_mb: u64,
+    usd_per_hour: f64,
+}
+
+fn adopt_share(offer: &Value, gpus: Option<&[u32]>) -> ApiResult<AdoptShare> {
+    let total = offer["gpus"].as_u64().unwrap_or(0) as u32;
+    let cpus = offer["cpus"].as_u64().unwrap_or(0) as f64;
+    let mem_mb = offer["mem_gb"].as_u64().unwrap_or(0) as f64 * 1024.0;
+    let rate = offer["usd_per_hour"].as_f64().unwrap_or(0.0);
+    let Some(g) = gpus else {
+        return Ok(AdoptShare { gpus: total, cpus: cpus as u32, mem_mb: mem_mb as u64, usd_per_hour: rate });
+    };
+    let hint = "the instance's GPU indices the run uses, as nvidia-smi numbers them, e.g. [0, 1, 2, 3]";
+    if g.is_empty() || total == 0 {
+        return Err(ApiError::bad_request("`gpus` must list at least one GPU of an instance that has GPUs", hint));
+    }
+    if let Some(bad) = g.iter().find(|i| **i >= total) {
+        return Err(ApiError::bad_request(format!("GPU {bad} isn't on the instance: it has {total} (0-{})", total - 1), hint));
+    }
+    if g.iter().collect::<HashSet<_>>().len() != g.len() {
+        return Err(ApiError::bad_request("`gpus` lists a GPU twice", hint));
+    }
+    let share = g.len() as f64 / f64::from(total);
+    Ok(AdoptShare { gpus: g.len() as u32, cpus: (cpus * share).round() as u32, mem_mb: (mem_mb * share).round() as u64, usd_per_hour: rate * share })
+}
+
+/// Refuses a run without `gpus` on an instance another adopted run is on, and GPUs another run
+/// already lists. (One that counts the whole instance, from before `gpus`, is left to be set.)
+fn adopt_gpus_free(s: &AppState, provider_id: &str, except: i64, gpus: Option<&[u32]>) -> ApiResult<()> {
+    let taken = |m: String| ApiError::new(StatusCode::CONFLICT, "gpus_taken", m, "give `gpus`: the GPU indices this run uses, none of another run's");
+    for (id, theirs) in crate::backend::cloud::adopted_on(&s.sched.store, provider_id, except)? {
+        match (gpus, theirs) {
+            (None, _) => return Err(taken(format!("job {id} already follows a run on this instance"))),
+            (_, None) => {}
+            (Some(g), Some(t)) => {
+                if let Some(x) = g.iter().find(|i| t.contains(i)) {
+                    return Err(taken(format!("GPU {x} is job {id}'s")));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// A job that follows a run on an instance launched outside compute.
@@ -2714,11 +2838,14 @@ async fn adopt_job(State(s): State<AppState>, sess: Session, body: Result<Json<A
         "outputs": req.outputs,
         "exit_code_file": req.exit_code_file,
         "terminate": req.terminate.unwrap_or(true),
+        "gpus": req.gpus,
     });
     let handle = b.adopt(&req.instance_id, &spec).await.map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "cannot_adopt", format!("{e:#}"), "check the instance id, that it runs, and that the coordinator's ssh key is on it"))?;
     let offer = &handle["instance"]["offer"];
-    let rate = offer["usd_per_hour"].as_f64().unwrap_or(0.0);
-    let gpus = offer["gpus"].as_u64().unwrap_or(0) as u32;
+    let share = adopt_share(offer, req.gpus.as_deref())?;
+    adopt_gpus_free(&s, handle["instance"]["provider_id"].as_str().unwrap_or_default(), 0, req.gpus.as_deref())?;
+    let rate = share.usd_per_hour;
+    let gpus = share.gpus;
     let nj = NewJob {
         array_id: None,
         array_index: None,
@@ -2728,8 +2855,8 @@ async fn adopt_job(State(s): State<AppState>, sess: Session, body: Result<Json<A
         snapshot: String::new(),
         resources: crate::model::Resources {
             nodes: 1,
-            cpus: offer["cpus"].as_u64().unwrap_or(0) as u32,
-            mem_mb: offer["mem_gb"].as_u64().unwrap_or(0) * 1024,
+            cpus: share.cpus,
+            mem_mb: share.mem_mb,
             gpus,
             gpu_type: (gpus > 0).then(|| offer["gpu_type"].as_str().unwrap_or("").to_string()),
             time_s,
@@ -2773,6 +2900,7 @@ async fn adopt_job(State(s): State<AppState>, sess: Session, body: Result<Json<A
             "instance": name,
             "gpu_type": offer["gpu_type"],
             "gpus": gpus,
+            "gpu_indices": req.gpus,
             "usd_per_hour": rate,
             "terminate_when_done": req.terminate.unwrap_or(true),
         })),

@@ -497,6 +497,11 @@ impl Store {
     }
 
     /// Stores a job's resources (the time limit a placement worked out for a job with none).
+    pub fn set_title(&self, id: i64, title: &str) -> Result<()> {
+        self.conn().execute("UPDATE jobs SET title = ?1 WHERE id = ?2", params![title, id])?;
+        Ok(())
+    }
+
     pub fn set_resources(&self, id: i64, r: &Resources) -> Result<()> {
         self.conn().execute("UPDATE jobs SET resources = ?1 WHERE id = ?2", params![serde_json::to_string(r)?, id])?;
         Ok(())

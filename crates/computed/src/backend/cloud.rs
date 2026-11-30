@@ -151,12 +151,46 @@ pub struct Adopted {
     /// A file the run writes its exit code to, if it does.
     #[serde(default)]
     pub exit_code_file: Option<String>,
-    /// Tear the instance down when the run ends.
+    /// Tear the instance down when the run ends (once no other adopted run is left on it).
     pub terminate: bool,
+    /// The instance's GPUs the run uses (`nvidia-smi` indices); none: all of them. Runs sharing
+    /// an instance each count their share of its GPUs, CPUs, memory and price.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpus: Option<Vec<u32>>,
 }
 
 fn adopted_of(job: &Job) -> Option<Adopted> {
     serde_json::from_value(job.handle.as_ref()?.get("adopted")?.clone()).ok()
+}
+
+/// The running adopted jobs other than `except` that follow a run on instance `provider_id`,
+/// with the GPUs each uses (`None`: all of them).
+pub fn adopted_on(store: &Store, provider_id: &str, except: i64) -> Result<Vec<(i64, Option<Vec<u32>>)>> {
+    Ok(store
+        .jobs_in_states(&[JobState::Running])?
+        .iter()
+        .filter(|j| j.id != except)
+        .filter_map(|j| {
+            let h = j.handle.as_ref()?;
+            let a = adopted_of(j)?;
+            (h["instance"]["provider_id"].as_str()? == provider_id).then_some((j.id, a.gpus))
+        })
+        .collect())
+}
+
+/// One `metrics.json`-style sample of an adopted run, read on its instance: its GPUs (all, or
+/// the ones it uses) and the free disk. Its own CPU and memory use aren't known (0).
+fn adopted_sample_script(gpus: Option<&[u32]>) -> String {
+    let ids = gpus.map(|g| format!("-i {}", g.iter().map(u32::to_string).collect::<Vec<_>>().join(","))).unwrap_or_default();
+    format!(
+        r#"now=$(date +%s); host=$(hostname)
+gpus=$(nvidia-smi {ids} --query-gpu=index,utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu --format=csv,noheader,nounits 2>/dev/null \
+  | awk -F', *' 'function num(x) {{ return (x ~ /^[0-9.]+$/) ? x : "null" }}
+      {{ printf "%s{{\"index\":%s,\"util_pct\":%s,\"mem_used_mb\":%s,\"mem_total_mb\":%s,\"power_w\":%s,\"temp_c\":%s}}",
+        (NR > 1 ? "," : ""), num($1), num($2), num($3), num($4), num($5), num($6) }}')
+disk=$(df -k "$HOME" 2>/dev/null | awk 'NR == 2 {{printf "%.1f", $4 / 1048576}}')
+printf '{{"t":%s,"cpu_pct":0,"rss_mb":0,"gpus":[%s],"disk_free_gb":%s,"host":"%s"}}\n' "$now" "$gpus" "${{disk:-null}}" "$host""#
+    )
 }
 
 /// A machine rented for a GPU watch, idle until a job of the same key takes it.
@@ -999,7 +1033,19 @@ impl CloudBackend {
         if !local.join("log").exists() {
             let _ = tokio::fs::write(local.join("log"), b"").await;
         }
-        if a.terminate {
+        // Other adopted runs on the instance keep it, and now share all of its price.
+        let others = adopted_on(&self.store, &inst.provider_id, job.id).unwrap_or_default();
+        if !others.is_empty() {
+            let gpus = |g: &Option<Vec<u32>>| g.as_ref().map_or(inst.offer.gpus.max(1), |g| g.len() as u32);
+            let total: u32 = others.iter().map(|(_, g)| gpus(g)).sum::<u32>().max(1);
+            for (id, g) in &others {
+                let rate = inst.offer.usd_per_hour * f64::from(gpus(g)) / f64::from(total);
+                if let Err(e) = self.store.cost_start(*id, &self.cfg.name, rate, Utc::now()) {
+                    tracing::warn!("re-rating adopted job {id}: {e:#}");
+                }
+            }
+            tracing::info!("{}: adopted {} kept after job {}: jobs {:?} still run on it", self.cfg.name, inst.name, job.id, others.iter().map(|(id, _)| id).collect::<Vec<_>>());
+        } else if a.terminate {
             match self.provider.terminate(inst).await {
                 Ok(()) => tracing::info!("{}: terminated adopted {} after job {}", self.cfg.name, inst.name, job.id),
                 Err(e) => tracing::warn!("terminating adopted {}: {e:#}", inst.name),
@@ -1835,10 +1881,12 @@ impl Backend for Cloud {
             let latest = lines.last().copied().unwrap_or("null");
             return Ok(super::parse_metrics(&format!("{latest}\n---\n{tail}")));
         }
-        if adopted_of(job).is_some() {
-            return Ok(json!({"latest": null, "history": []}));
-        }
         let inst = b.instance(job, false).await?;
+        if let Some(a) = adopted_of(job) {
+            let node = inst.nodes.first().context("the adopted instance has no address")?;
+            let line = b.provider.shell(node)?.run(&adopted_sample_script(a.gpus.as_deref())).await?.text();
+            return Ok(super::parse_metrics(&format!("{}\n---\n", line.trim())));
+        }
         b.remote(&inst, 0)?.metrics(job.id, history).await
     }
 

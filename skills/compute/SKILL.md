@@ -219,7 +219,14 @@ compute adopt '{"backend": "lambda", "instance_id": "<id>", "title": "train run"
 ```
 
 Optional: `exit_code_file` (else an ended run counts as succeeded), `"terminate": false`,
-`time`, `max_cost_usd`. Cancelling the job terminates the instance.
+`time`, `max_cost_usd`, `gpus`. Cancelling the job terminates the instance.
+
+Several runs on one instance (say two 4-GPU runs on an 8-GPU box): adopt each with `gpus`, the
+`nvidia-smi` indices it uses (`"gpus": [0, 1, 2, 3]`, then `[4, 5, 6, 7]`). Each job then counts
+its share of the GPUs, CPUs, memory and price, the fleet shows only its own GPUs, and the
+instance is torn down only when the last run ends (or the last job is cancelled; cancelling one
+of several only stops following it). An adopted job already counting the whole instance gets its
+GPUs with `compute edit <id> '{"adopted": {"gpus": [0, 1, 2, 3]}}'`.
 
 ### 3e. Multi-node jobs
 
