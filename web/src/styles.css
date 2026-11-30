@@ -1664,13 +1664,15 @@ header > .skel,
   gap: 1.25rem;
 }
 
-/* Each job's GPUs as a group, as wide as its boards need; small groups share a row. Sized so
-   a busy fleet fits on one screen. */
+/* Each job's GPUs as a group exactly as wide as its cards, packed left to right like words:
+   every card the same size, cards in a group a step apart and groups two. Sized so a busy fleet
+   fits on one screen. */
 .fleet-gpus {
+  --gpu-w: 10rem;
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: 1rem 1.25rem;
+  gap: 1.1rem 2.25rem;
   min-width: 0;
 }
 
@@ -1680,8 +1682,9 @@ header > .skel,
 }
 
 .gpu-group {
-  flex: 1 1 calc(var(--cards) * 10rem);
-  min-width: 0;
+  flex: 0 1 auto;
+  /* Room for some of the title over a one-card group. */
+  min-width: min(13rem, 100%);
   max-width: 100%;
 }
 
@@ -1719,11 +1722,18 @@ header > .skel,
   list-style: none;
   margin: 0;
   padding: 0;
-  display: grid;
-  /* As many columns as fit at 8.5rem (an 11.5rem maximum here would size the count by it and
-     leave a two-card group in one column); the card itself stops at 11.5rem on a wide row. */
-  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  display: flex;
+  flex-wrap: wrap;
   gap: 0.9rem 1rem;
+  /* At most eight cards a row (a 16-GPU job as two rows of eight). */
+  max-width: calc(8 * var(--gpu-w) + 7rem);
+}
+
+/* Where eight don't fit on a row, a big job's cards go four a row instead of six and two. */
+@media (max-width: 1440px) {
+  .gpu-rack-many {
+    max-width: calc(4 * var(--gpu-w) + 3rem);
+  }
 }
 
 /* One GPU as the card it is, at a three-quarter angle: shroud (front), backplate (top edge),
@@ -1738,8 +1748,9 @@ header > .skel,
   --pcb: #0f2a22;
   --gold: #d4a94e;
   --heat: #ff8a2a;
-  min-width: 0;
-  max-width: 11.5rem;
+  flex: none;
+  width: var(--gpu-w);
+  max-width: 100%;
 }
 
 .gpu > a {
@@ -2572,8 +2583,12 @@ header > .skel,
   }
   /* Fleet: two GPU boards a row (small jobs share one), smaller readouts, and the tables as
      stacked rows (each value under its column's name) instead of scrolling. */
+  .fleet-gpus {
+    --gpu-w: calc(50vw - 2rem);
+    column-gap: 1rem;
+  }
   .gpu-group {
-    flex-basis: calc(var(--cards) * 8.5rem);
+    min-width: 0;
   }
   .readouts {
     gap: 0.75rem;

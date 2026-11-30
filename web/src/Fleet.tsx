@@ -265,7 +265,7 @@ function GpuGroup({ job, hue }: { job: FleetJob; hue: number | undefined }) {
   return (
     <section
       className="gpu-group"
-      style={{ ...userStyle(hue), "--cards": Math.min(boards.length, 8) } as CSSProperties}
+      style={userStyle(hue)}
       aria-label={`Job ${job.id}: ${job.title}`}
     >
       <header>
@@ -286,7 +286,7 @@ function GpuGroup({ job, hue }: { job: FleetJob; hue: number | undefined }) {
           )}
         </span>
       </header>
-      <ul className="gpu-rack">
+      <ul className={`gpu-rack${boards.length >= 8 ? " gpu-rack-many" : ""}`}>
         {boards.map((g, i) => (
           <GpuBoard key={i} job={job} gpu={g} slot={i} hue={hue} />
         ))}
@@ -465,7 +465,7 @@ function FleetSkeleton() {
         </div>
         <div className="fleet-gpus">
           {groups.map((n, g) => (
-            <section key={g} className="gpu-group fleet-skel-group" style={{ "--cards": n } as CSSProperties}>
+            <section key={g} className="gpu-group fleet-skel-group">
               <header>
                 <span className="skel skel-phrase" />
                 <span className="skel skel-word" />
