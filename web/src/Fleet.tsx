@@ -81,6 +81,7 @@ const jobHref = (id: number) => `#/fleet/jobs/${id}`;
 
 // ---------------------------------------------------------------- GPU boards
 
+/** Segments in the utilisation bar under each card. */
 const CHIPS = 8;
 
 /** How the card is cooled, from its model: data-centre parts are passive heatsinks (the
@@ -148,10 +149,9 @@ function Fan({ big }: { big?: boolean }) {
 function GpuBoard({ job, gpu, slot, hue }: { job: FleetJob; gpu: FleetGpu | null; slot: number; hue: number | undefined }) {
   const util = gpu?.util_pct ?? null;
   const load = util === null ? 0 : Math.min(1, Math.max(0, util / 100));
-  const vram = gpu?.mem_used_mb != null && gpu.mem_total_mb ? Math.min(1, gpu.mem_used_mb / gpu.mem_total_mb) : 0;
   // Fans and airflow follow power when it's known (450 W is a big card flat out), else load.
   const spinLoad = gpu?.power_w != null ? Math.min(1, gpu.power_w / 450) : load;
-  const lit = vram * CHIPS;
+  const lit = load * CHIPS;
   const staging = job.state === "staging";
   const stale = job.sample?.stale ?? false;
   const kind = cooler(job.gpu_type);
@@ -234,7 +234,7 @@ function GpuBoard({ job, gpu, slot, hue }: { job: FleetJob; gpu: FleetGpu | null
             <b className="gpu-util">{staging ? "…" : util === null ? "–" : `${Math.round(util)}%`}</b>
             <span className="gpu-idx">GPU {idx}</span>
           </span>
-          <span className="gpu-vram">
+          <span className="gpu-bar">
             {Array.from({ length: CHIPS }, (_, i) => (
               <span key={i} className="gpu-chip" style={{ "--fill": Math.min(1, Math.max(0, lit - i)).toFixed(2) } as CSSProperties} />
             ))}
