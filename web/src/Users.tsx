@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ApiError, type BackendRef, type KeyPolicy, type User, addUser, listUsers, removeUser, setUserAccess } from "./api";
+import { ApiError, type BackendRef, type KeyPolicy, type SecretRef, type ShareableSecret, type User, addUser, listUsers, removeUser, setUserAccess } from "./api";
 import { usePoll } from "./util";
 
 const errorText = (e: unknown) => (e instanceof ApiError ? `${e.message}${e.hint ? `. ${e.hint}` : ""}` : String(e));
@@ -111,12 +111,11 @@ function AccessSummary({ u }: { u: User }) {
       ) : (
         <span className="muted small">No backends</span>
       )}
-      {!u.owner &&
-        a.policy.secrets?.map((name) => (
-          <span key={`secret:${name}`} className="tag" title={`${u.name || "This key"} may use the secret ${name} in jobs`}>
-            secret {name}
-          </span>
-        ))}
+      {a.policy.secrets?.map((r) => (
+        <span key={`secret:${r.key}:${r.name}`} className="tag" title={`${u.name || "This key"} may use the shared secret ${r.name} in jobs`}>
+          secret {r.name}
+        </span>
+      ))}
     </span>
   );
 }
@@ -156,10 +155,14 @@ function AccessEditor({
 }: {
   u: User;
   backends: BackendRef[];
-  secrets: string[];
+  secrets: ShareableSecret[];
   onSaved: () => void;
   onClose: () => void;
 }) {
+  // A key's own secrets need no share.
+  const shareable = secrets.filter((s) => s.key !== u.fingerprint);
+  const manyKeys = new Set(shareable.map((s) => s.key)).size > 1;
+  const id = (r: SecretRef) => `${r.key}\n${r.name}`;
   const policy = u.access?.policy ?? { backends: null };
   const defaults = backends.filter((b) => u.owner || !b.paid).map((b) => b.name);
   const [custom, setCustom] = useState(policy.backends !== null);
@@ -172,7 +175,7 @@ function AccessEditor({
       }),
     ),
   );
-  const [shared, setShared] = useState<Set<string>>(new Set(policy.secrets ?? []));
+  const [shared, setShared] = useState<Set<string>>(new Set((policy.secrets ?? []).map(id)));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const who = u.name || "this key";
@@ -200,7 +203,7 @@ function AccessEditor({
       next = {
         backends: custom ? backends.map((b) => b.name).filter((n) => chosen.has(n)) : null,
         limits,
-        secrets: u.owner ? [] : secrets.filter((n) => shared.has(n)),
+        secrets: shareable.filter((s) => shared.has(id(s))).map(({ key, name }) => ({ key, name })),
       };
     } catch (e) {
       setError(errorText(e));
@@ -296,33 +299,34 @@ function AccessEditor({
         )}{" "}
         Empty caps mean no limit beyond the network's hourly budget. Running jobs are never stopped by a cap.
       </p>
-      {!u.owner && (
-        <fieldset className="access-secrets">
-          <legend>Secrets {who} may use</legend>
-          {secrets.length ? (
-            secrets.map((n) => (
-              <label key={n} className="access-backend">
-                <input
-                  type="checkbox"
-                  checked={shared.has(n)}
-                  onChange={(e) => {
-                    const next = new Set(shared);
-                    if (e.target.checked) next.add(n);
-                    else next.delete(n);
-                    setShared(next);
-                  }}
-                />
-                {n}
-              </label>
-            ))
-          ) : (
-            <span className="small muted">No secrets stored yet.</span>
-          )}
-          <p className="small muted access-default">
-            Their jobs can use these by name, so they can read the values inside a job. They can't replace or delete them.
-          </p>
-        </fieldset>
-      )}
+      <fieldset className="access-secrets">
+        <legend>Secrets {who} may use</legend>
+        {shareable.length ? (
+          shareable.map((s) => (
+            <label key={id(s)} className="access-backend">
+              <input
+                type="checkbox"
+                checked={shared.has(id(s))}
+                onChange={(e) => {
+                  const next = new Set(shared);
+                  if (e.target.checked) next.add(id(s));
+                  else next.delete(id(s));
+                  setShared(next);
+                }}
+              />
+              {s.name}
+              {manyKeys && <span className="muted small"> ({s.key_name})</span>}
+            </label>
+          ))
+        ) : (
+          <span className="small muted">No owner-key secrets to share.</span>
+        )}
+        <p className="small muted access-default">
+          Secrets are per key: {who} can't use another key's secret unless it's ticked here. Their jobs can use these by
+          name, so they can read the values inside a job, but they can't replace or delete them. Their own secret of the
+          same name wins.
+        </p>
+      </fieldset>
       <div className="toggle">
         <button className="btn btn-primary" type="submit" disabled={busy}>
           {busy ? "Saving…" : "Save access"}
@@ -348,7 +352,7 @@ function UserRow({
 }: {
   u: User;
   backends: BackendRef[];
-  secrets: string[];
+  secrets: ShareableSecret[];
   onChanged: () => void;
 }) {
   const [editing, setEditing] = useState(false);

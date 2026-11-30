@@ -1451,7 +1451,9 @@ impl Scheduler {
     /// Files and settings for staging `job` on `backend`: secrets, dataset copies and
     /// same-backend inputs. Images are public, so pulls need no registry credentials.
     async fn stage_files(&self, backend: &Arc<dyn Backend>, job: &Job) -> Result<StageFiles> {
-        let mut files = StageFiles { secrets_env: self.secrets.env_file(&job.secrets)?, ..Default::default() };
+        // Resolved now, as the submitting key: a secret deleted or unshared since fails the job.
+        let refs = self.secrets.check(&self.store, &job.key_fingerprint, &job.secrets).map_err(|e| anyhow::anyhow!(e.message))?;
+        let mut files = StageFiles { secrets_env: self.secrets.env_file(&refs)?, ..Default::default() };
         if job.spec.container.is_some() {
             let runtimes = backend.runtimes();
             let rt = if runtimes.iter().any(|r| r == "docker") {

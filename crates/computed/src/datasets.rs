@@ -50,6 +50,10 @@ pub enum Source {
         repo_type: Option<String>,
         #[serde(default)]
         secret: Option<String>,
+        /// Filled in at registration: whose secret `secret` is (the registering key's own, or
+        /// one shared with it). Whatever a request sends here is replaced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        secret_key: Option<String>,
         /// Filled in at registration: the commit the revision resolved to.
         #[serde(default)]
         commit: Option<String>,
@@ -94,7 +98,7 @@ enum Origin {
     Dir { shell: Arc<dyn Shell>, path: String, glob: Option<String>, backend: Option<String> },
     /// The uploaded archive on the coordinator.
     Upload(std::path::PathBuf),
-    Hf { repo: String, repo_type: Option<String>, commit: String, secret: Option<String> },
+    Hf { repo: String, repo_type: Option<String>, commit: String, secret: Option<crate::secrets::SecretRef> },
     Rclone { remote: String },
 }
 
@@ -104,7 +108,8 @@ impl Scheduler {
     }
 
     /// Registers a dataset version. Returns the row and whether it was new.
-    pub async fn register_dataset(&self, req: RegisterReq) -> Result<(DatasetRow, bool), ApiError> {
+    /// `key` is the registering key: a Hugging Face `secret` means its own or one shared with it.
+    pub async fn register_dataset(&self, req: RegisterReq, key: &str) -> Result<(DatasetRow, bool), ApiError> {
         if !valid_dir_name(&req.name) {
             return Err(ApiError::bad_request("dataset name is invalid", "use letters, digits, _ . and -, up to 64 characters"));
         }
@@ -169,16 +174,18 @@ impl Scheduler {
                 if !ok(&repo) || !ok(&revision) || repo_type.as_deref().is_some_and(|t| !["model", "dataset", "space"].contains(&t)) {
                     return Err(ApiError::bad_request("bad Hugging Face repo, revision or repo_type", "e.g. {\"repo\": \"org/name\", \"repo_type\": \"dataset\"}"));
                 }
-                if let Some(s) = &secret {
-                    self.secrets.check(std::slice::from_ref(s))?;
-                }
-                let token = match &secret {
-                    Some(s) => self.secrets.value(s, "HF_TOKEN")?,
+                let secret_ref = match &secret {
+                    Some(s) => self.secrets.check(&self.store, key, std::slice::from_ref(s))?.pop(),
                     None => None,
                 };
+                let token = match &secret_ref {
+                    Some(r) => self.secrets.value(r, "HF_TOKEN")?,
+                    None => None,
+                };
+                let secret_key = secret_ref.map(|r| r.key);
                 let (commit, size, files) = hf_resolve(&repo, repo_type.as_deref(), &revision, token.as_deref()).await?;
                 let version = commit[..12.min(commit.len())].to_string();
-                (version, size, files, Source::Hf { repo, revision, repo_type, secret, commit: Some(commit) })
+                (version, size, files, Source::Hf { repo, revision, repo_type, secret, secret_key, commit: Some(commit) })
             }
             Source::Rclone { remote, via } => {
                 if remote.is_empty()
@@ -385,7 +392,7 @@ impl Scheduler {
             }
             Origin::Hf { repo, repo_type, commit, secret } => {
                 let token = match &secret {
-                    Some(s) => self.secrets.value(s, "HF_TOKEN")?.unwrap_or_default(),
+                    Some(r) => self.secrets.value(r, "HF_TOKEN")?.unwrap_or_default(),
                     None => String::new(),
                 };
                 let rt = repo_type.map(|t| format!(" --repo-type {t}")).unwrap_or_default();
@@ -467,11 +474,12 @@ impl Scheduler {
                 Origin::Dir { shell, path, glob, backend }
             }
             Source::Upload { sha256 } => Origin::Upload(crate::snapshots::blob_path(&self.paths.datasets_dir(), &sha256)),
-            Source::Hf { repo, repo_type, commit, secret, .. } => Origin::Hf {
+            Source::Hf { repo, repo_type, commit, secret, secret_key, .. } => Origin::Hf {
                 repo,
                 repo_type,
                 commit: commit.context("dataset has no resolved commit")?,
-                secret,
+                // No owner recorded (it couldn't be migrated): no token rather than a guess.
+                secret: secret.zip(secret_key).map(|(name, key)| crate::secrets::SecretRef { key, name }),
             },
             Source::Rclone { remote, .. } => Origin::Rclone { remote },
         })

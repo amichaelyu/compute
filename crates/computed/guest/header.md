@@ -37,8 +37,8 @@ When `COMPUTE_URL` is an `https://` address (through Cloudflare):
 ## Guest keys: what the network enforces
 
 Unless {{OWNER}} made your key an owner, it is a guest key (`compute whoami` says
-`"scope": "guest"`, with these rules in `restrictions` and the backends and secrets you may and
-may not use), and the daemon enforces this:
+`"scope": "guest"`, with these rules in `restrictions`, the backends you may and may not use,
+and the secrets you can use), and the daemon enforces this:
 
 - **Jobs run sandboxed in a container.** Every job needs a `container`: a public `image`
   (e.g. `{"image": "python:3.12"}` or your own pushed to a public registry), or a `build` from a
@@ -56,9 +56,10 @@ may not use), and the daemon enforces this:
   instance of its own instead of the container sandbox.
 - **Your own things only.** Logs, metrics, outputs, edit, cancel and delete-outputs work on your own
   jobs; other jobs show their state but not their command or env. Secrets, datasets and
-  snapshots are visible and usable only by whoever created them (plus any secrets {{OWNER}}
-  shared with your key, which `compute secrets` lists and you can use but not change) (a snapshot counts as yours
-  once you've uploaded it). Datasets come from uploads, Hugging Face or your own jobs' outputs,
+  snapshots are visible and usable only by whoever created them (a snapshot counts as yours once
+  you've uploaded it), plus any secrets {{OWNER}} shared with your key, which `compute secrets`
+  lists and you can use but not change. Secret names are your own: storing `hf` never touches
+  anyone else's `hf`, and {{OWNER}}'s jobs can't use yours. Datasets come from uploads, Hugging Face or your own jobs' outputs,
   not from directories on the hosts or their rclone remotes.
 - **Shared settings are the owner's.** Turning backends on or off, the image build list and Slurm queue
   views are refused (403).

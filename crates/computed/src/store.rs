@@ -610,8 +610,38 @@ impl Store {
         .is_some())
     }
 
-    pub fn disown_all(&self, kind: &str, id: &str) -> Result<()> {
-        self.conn().execute("DELETE FROM ownership WHERE kind = ?1 AND id = ?2", params![kind, id])?;
+    /// Every `(id, fingerprint)` claim of `kind`, oldest first.
+    pub fn claims(&self, kind: &str) -> Result<Vec<(String, String)>> {
+        let c = self.conn();
+        let mut stmt = c.prepare("SELECT id, fingerprint FROM ownership WHERE kind = ?1 ORDER BY created_at")?;
+        let rows = stmt.query_map(params![kind], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    pub fn disown_kind(&self, kind: &str) -> Result<()> {
+        self.conn().execute("DELETE FROM ownership WHERE kind = ?1", params![kind])?;
+        Ok(())
+    }
+
+    /// Every stored key policy: `(fingerprint, policy)`.
+    pub fn key_policies(&self) -> Result<Vec<(String, crate::policy::KeyPolicy)>> {
+        let c = self.conn();
+        let mut stmt = c.prepare("SELECT fingerprint, policy FROM key_policies")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (fp, text) = row?;
+            let p = serde_json::from_str(&text).with_context(|| format!("reading the access policy of {fp}"))?;
+            out.push((fp, p));
+        }
+        Ok(out)
+    }
+
+    pub fn set_dataset_source(&self, name: &str, version: &str, source: &serde_json::Value) -> Result<()> {
+        self.conn().execute(
+            "UPDATE datasets SET source = ?3 WHERE name = ?1 AND version = ?2",
+            params![name, version, source.to_string()],
+        )?;
         Ok(())
     }
 

@@ -39,7 +39,7 @@ The daemon reads `~/.config/compute` (or `$COMPUTE_CONFIG_DIR`):
 | --- | --- |
 | `hosts.toml` | Backends, `[budget] hourly_usd` (0: paid backends run nothing), `[registry]` for builds, and `owners`. Start from `hosts.example.toml`; keep yours out of git (it's ignored). |
 | `allowed_signers` | SSH keys allowed to use the API (`<name> <keytype> <base64>`). The dashboard's Users page edits it. |
-| `secrets/` | Named job secrets, managed through the API. |
+| `secrets/` | Named job secrets, managed through the API: one folder per key (`k-<hash>/`), and `daemon/` for the registry login. |
 | `runpod.key`, `lambda.key`, `modal.toml` | Cloud API keys (0600). |
 | `computed.env` | `COMPUTE_LISTEN`, Cloudflare Access (`COMPUTE_CF_TEAM_DOMAIN`, `COMPUTE_CF_AUD`, `COMPUTE_CF_EMAILS`), `COMPUTE_OWNER`, `COMPUTE_REGISTRY_PREFIX`. |
 
@@ -77,8 +77,10 @@ arm64, Windows x86_64, served from `GET /v1/cli`), prints their public key for y
 **Users** page, then signs them in and installs the skill for Claude Code (and Codex). After that
 the CLI updates itself and the skill when you deploy a new build, checking at most once a day
 (`COMPUTE_NO_UPDATE=1` turns it off; `compute update` does it at once). Keys named in `owners` have
-full access; everyone else is a guest, whose jobs run sandboxed and who sees only their own jobs,
-secrets and datasets. Per person, **Access** sets which backends they may use and caps their spend
+full access; everyone else is a guest, whose jobs run sandboxed and who sees only their own jobs
+and datasets. Secrets are per key for everyone, owners included: only the key that stored one can
+use, replace or delete it, unless the owner shares an owner key's secret with another key on
+**Access**. Per person, **Access** sets which backends they may use and caps their spend
 on each paid one (per hour, per month). Caps decide whether a job starts; running jobs are never
 stopped. Removing someone signs them out and cancels their queued jobs.
 

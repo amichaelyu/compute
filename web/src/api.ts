@@ -158,8 +158,19 @@ export interface SpendLimit {
 export interface KeyPolicy {
   backends: string[] | null;
   limits?: Record<string, SpendLimit>;
-  /** Secrets shared with a guest key: its jobs may use them, it can't change them. */
-  secrets?: string[];
+  /** Owner keys' secrets shared with this key: its jobs may use them, it can't change them. */
+  secrets?: SecretRef[];
+}
+
+/** One key's secret: `key` is its owner's fingerprint. */
+export interface SecretRef {
+  key: string;
+  name: string;
+}
+
+/** An owner key's secret the owner may share, with that key's name. */
+export interface ShareableSecret extends SecretRef {
+  key_name: string;
 }
 
 export interface UserAccess {
@@ -184,7 +195,7 @@ export interface BackendRef {
   paid: boolean;
 }
 
-export const listUsers = () => api<{ users: User[]; backends: BackendRef[]; secrets: string[] }>("/v1/users");
+export const listUsers = () => api<{ users: User[]; backends: BackendRef[]; secrets: ShareableSecret[] }>("/v1/users");
 export const setUserAccess = (fingerprint: string, policy: KeyPolicy) =>
   api<User>(`/v1/users/access?fingerprint=${encodeURIComponent(fingerprint)}`, {
     method: "PUT",

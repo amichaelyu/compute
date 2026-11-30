@@ -56,7 +56,7 @@ If it isn't installed, ask the user to run the network's install command; don't 
 ```bash
 compute backends            # one line per backend
 compute backends <name>     # hardware, live availability, restrictions (JSON)
-compute whoami              # your scope; the backends, limits and secrets your key may (and may not) use; a guest's restrictions
+compute whoami              # your scope; the backends and limits your key may (and may not) use, the secrets it can use; a guest's restrictions
 ```
 
 Restrictions are enforced by placement, so pick `cpus`, `mem_gb`, `gpus` and `time` within
@@ -370,6 +370,11 @@ compute delete-outputs 42                        # free a finished job's disk
 
 Refer to tokens by name only: `"secrets": ["wandb", "hf"]`. Never put a token in `env` or
 `command`. Values are injected at run time and redacted from served logs.
+
+Secrets are per key: each person's are their own, so everyone can have their own `hf`. A name
+in a job means the submitting key's own secret, else one the owner shared with that key. Nobody
+else can use, list or replace yours, owners included; `secret_missing` means you have none of
+that name.
 
 ```bash
 compute secrets     # names and key names only; values are never returned

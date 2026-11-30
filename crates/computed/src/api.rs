@@ -144,15 +144,10 @@ impl Session {
         ))
     }
 
-    /// Owners may use anything; guests what they created (`kind`: snapshot, secret, dataset).
+    /// Owners may use anything; guests what they created (`kind`: snapshot, dataset). Secrets
+    /// are per key for everyone: see `secrets.rs`.
     fn may_use(&self, s: &AppState, kind: &str, id: &str) -> ApiResult<bool> {
         Ok(!self.guest || s.sched.store.owns(kind, id, &self.fingerprint)?)
-    }
-
-    /// Whether this caller's jobs may use secret `name`: its own, or one the owner shared with
-    /// its key (`secrets` in its access policy). Replacing or deleting needs `may_use`.
-    fn may_use_secret(&self, s: &AppState, name: &str) -> ApiResult<bool> {
-        Ok(self.may_use(s, "secret", name)? || s.sched.store.key_policy(&self.fingerprint)?.secrets.iter().any(|n| n == name))
     }
 
     /// Submitting jobs, uploading code and changing secrets need an SSH-key session.
@@ -238,16 +233,14 @@ async fn whoami(State(s): State<AppState>, sess: Session) -> ApiResult<Json<Valu
         v["backends_not_allowed"] =
             s.sched.backends.iter().map(|b| b.name()).filter(|n| !allowed.contains(n)).collect::<Vec<_>>().into();
         v["limits"] = a["limits"].clone();
-        let (mut usable, mut not_usable) = (Vec::new(), Vec::new());
-        for i in s.sched.secrets.list()? {
-            if !sess.guest || sess.may_use_secret(&s, &i.name)? {
-                usable.push(i.name);
-            } else if s.sched.registry.secret.as_deref() != Some(i.name.as_str()) {
-                not_usable.push(i.name);
+        // Its own secrets, then those shared with it (its own win on a name clash).
+        let mut usable: Vec<String> = s.sched.secrets.list(&sess.fingerprint)?.into_iter().map(|i| i.name).collect();
+        for r in s.sched.secrets.shared_with(&s.sched.store, &sess.fingerprint)? {
+            if !usable.contains(&r.name) {
+                usable.push(r.name);
             }
         }
         v["secrets"] = usable.into();
-        v["secrets_not_allowed"] = not_usable.into();
         if sess.guest {
             v["restrictions"] = GUEST_RESTRICTIONS.into();
         }
@@ -473,7 +466,7 @@ async fn submit(State(s): State<AppState>, sess: Session, body: Result<Json<Valu
             "upload it with POST /v1/snapshots first",
         ));
     }
-    s.sched.secrets.check(&req.secrets)?;
+    s.sched.secrets.check(&s.sched.store, &sess.fingerprint, &req.secrets)?;
 
     if let Some(key) = &req.idempotency_key {
         let existing: Vec<Job> =
@@ -699,11 +692,6 @@ fn guest_request(s: &AppState, sess: &Session, req: &JobRequest) -> ApiResult<()
     }
     if req.resources.nodes > 1 {
         return Err(forbid("guest jobs run on one node".into(), "set resources.nodes to 1"));
-    }
-    for n in &req.secrets {
-        if !sess.may_use_secret(s, n)? {
-            return Err(forbid(format!("secret {n:?} isn't yours"), "store your own with PUT /v1/secrets/{name}, or ask the network's owner to share it with your key"));
-        }
     }
     for inp in &req.inputs {
         if let Some(j) = s.sched.store.get_job(inp.from_job)?
@@ -1043,7 +1031,8 @@ async fn job_logs(State(s): State<AppState>, sess: Session, Path(id): Path<i64>,
     let (data, size) = backend.logs(&j, offset, max).await?;
     let next = offset + data.len() as u64;
     let mut text = String::from_utf8_lossy(&data).into_owned();
-    for secret in s.sched.secrets.values(&j.secrets) {
+    let refs: Vec<_> = j.secrets.iter().filter_map(|n| s.sched.secrets.resolve(&s.sched.store, &j.key_fingerprint, n).ok().flatten()).collect();
+    for secret in s.sched.secrets.values(&refs) {
         text = text.replace(&secret, "***");
     }
     Ok(Json(json!({
@@ -1750,9 +1739,16 @@ async fn list_users(State(s): State<AppState>, sess: Session) -> ApiResult<Json<
         out.push(v);
     }
     let backends: Vec<Value> = s.sched.backends.iter().map(|b| json!({"name": b.name(), "paid": b.is_paid()})).collect();
-    // Secrets the owner may share with guests (not the registry login); names only.
-    let secrets: Vec<String> =
-        s.sched.secrets.list()?.into_iter().map(|i| i.name).filter(|n| s.sched.registry.secret.as_deref() != Some(n.as_str())).collect();
+    // Owner keys' secrets, which the owner may share with other keys; names only.
+    let mut secrets = Vec::new();
+    for u in crate::users::list(s.auth.allowed_signers())? {
+        if is_guest(&s, &u.name) {
+            continue;
+        }
+        for i in s.sched.secrets.list(&u.fingerprint)? {
+            secrets.push(json!({"key": u.fingerprint, "key_name": u.name, "name": i.name}));
+        }
+    }
     Ok(Json(json!({"users": out, "backends": backends, "secrets": secrets})))
 }
 
@@ -1795,12 +1791,15 @@ async fn set_user_access(
     policy.limits.retain(|_, l| !l.is_empty());
     policy.secrets.sort();
     policy.secrets.dedup();
-    for n in &policy.secrets {
-        if !s.sched.secrets.exists(n) {
-            return Err(ApiError::bad_request(format!("unknown secret {n:?}"), "use names from GET /v1/secrets"));
-        }
-        if s.sched.registry.secret.as_deref() == Some(n.as_str()) {
-            return Err(ApiError::bad_request(format!("secret {n:?} is the daemon's registry login"), "share another secret"));
+    policy.secrets.retain(|r| r.key != user.fingerprint); // its own needs no share
+    for r in &policy.secrets {
+        // Only owner keys' secrets can be shared: a guest's stay its own.
+        let owner_key = users.iter().any(|u| u.fingerprint == r.key && !is_guest(&s, &u.name));
+        if !owner_key || !s.sched.secrets.exists(&r.key, &r.name) {
+            return Err(ApiError::bad_request(
+                format!("no shareable secret {:?} of key {:?}", r.name, r.key),
+                "share one of the `secrets` that GET /v1/users lists, as {\"key\", \"name\"}",
+            ));
         }
     }
     s.sched.store.set_key_policy(&user.fingerprint, &policy)?;
@@ -1935,24 +1934,29 @@ async fn guest_skill(_sess: Session, headers: HeaderMap, OriginalUri(uri): Origi
 
 // ------------------------------------------------------------------ secrets
 
+/// The caller's own secrets, then those shared with it (`shared`: usable, not changeable). An
+/// owner also sees the daemon's registry login (`daemon`), which only owners can replace.
 async fn list_secrets(State(s): State<AppState>, sess: Session) -> ApiResult<Json<Value>> {
-    let mut list = s.sched.secrets.list()?;
-    if sess.guest {
-        let mut mine = Vec::new();
-        for i in list {
-            if sess.may_use_secret(&s, &i.name)? {
-                mine.push(i);
-            }
-        }
-        list = mine;
+    let mut out = Vec::new();
+    let mut seen = Vec::new();
+    for i in s.sched.secrets.list(&sess.fingerprint)? {
+        seen.push(i.name.clone());
+        out.push(json!({"name": i.name, "keys": i.keys, "updated_at": fmt(&s.tz, i.updated_at)}));
     }
-    let mut out = Vec::with_capacity(list.len());
-    for i in &list {
-        let mut v = json!({"name": i.name, "keys": i.keys, "updated_at": fmt(&s.tz, i.updated_at)});
-        if sess.guest && !sess.may_use(&s, "secret", &i.name)? {
-            v["shared"] = true.into(); // the owner's, shared with this key: usable, not changeable
+    for r in s.sched.secrets.shared_with(&s.sched.store, &sess.fingerprint)? {
+        if seen.contains(&r.name) {
+            continue; // its own of that name wins
         }
-        out.push(v);
+        seen.push(r.name.clone());
+        if let Some(i) = s.sched.secrets.list(&r.key)?.into_iter().find(|i| i.name == r.name) {
+            out.push(json!({"name": i.name, "keys": i.keys, "updated_at": fmt(&s.tz, i.updated_at), "shared": true}));
+        }
+    }
+    if !sess.guest
+        && let Some(n) = &s.sched.registry.secret
+        && let Some(i) = s.sched.secrets.list(crate::secrets::DAEMON)?.into_iter().find(|i| &i.name == n)
+    {
+        out.push(json!({"name": i.name, "keys": i.keys, "updated_at": fmt(&s.tz, i.updated_at), "daemon": true}));
     }
     Ok(Json(json!({"secrets": out})))
 }
@@ -1962,6 +1966,19 @@ struct SecretReq {
     env: BTreeMap<String, String>,
 }
 
+/// Where `name` lives for this caller: the daemon's registry login for an owner, else the
+/// caller's own namespace. A guest can't name the registry login at all.
+fn secret_home(s: &AppState, sess: &Session, name: &str) -> ApiResult<String> {
+    if s.sched.registry.secret.as_deref() == Some(name) {
+        if sess.guest {
+            return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden", format!("secret {name:?} is the daemon's registry login"), "pick another name"));
+        }
+        return Ok(crate::secrets::DAEMON.to_string());
+    }
+    Ok(sess.fingerprint.clone())
+}
+
+/// Stores a secret in the caller's own namespace: nobody else can use, see or replace it.
 async fn put_secret(
     State(s): State<AppState>,
     sess: Session,
@@ -1970,28 +1987,19 @@ async fn put_secret(
 ) -> ApiResult<Json<Value>> {
     sess.require_full()?;
     let Json(req) = body.map_err(json_err)?;
-    if sess.guest && s.sched.registry.secret.as_deref() == Some(name.as_str()) {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "forbidden", format!("secret {name:?} is the daemon's registry login"), "pick another name"));
-    }
-    if s.sched.secrets.exists(&name) && !sess.may_use(&s, "secret", &name)? {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "not_yours", format!("secret {name:?} belongs to someone else"), "pick another name, e.g. prefixed with your own"));
-    }
+    let home = secret_home(&s, &sess, &name)?;
     let keys: Vec<String> = req.env.keys().cloned().collect();
-    s.sched.secrets.put(&name, req.env)?;
-    s.sched.store.claim("secret", &name, &sess.fingerprint)?;
+    s.sched.secrets.put(&home, &name, req.env)?;
     Ok(Json(json!({"name": name, "keys": keys})))
 }
 
 async fn delete_secret(State(s): State<AppState>, sess: Session, Path(name): Path<String>) -> ApiResult<Json<Value>> {
     sess.require_full()?;
-    if s.sched.secrets.exists(&name) && !sess.may_use(&s, "secret", &name)? {
-        return Err(ApiError::new(StatusCode::FORBIDDEN, "not_yours", format!("secret {name:?} belongs to someone else"), ""));
-    }
-    if s.sched.secrets.delete(&name)? {
-        s.sched.store.disown_all("secret", &name)?;
+    let home = secret_home(&s, &sess, &name)?;
+    if s.sched.secrets.delete(&home, &name)? {
         Ok(Json(json!({"deleted": name})))
     } else {
-        Err(ApiError::not_found(format!("secret {name} not found")))
+        Err(ApiError::not_found(format!("you have no secret {name}")))
     }
 }
 
@@ -2023,13 +2031,12 @@ async fn register_dataset(
         match &req.source {
             Source::HostPath { .. } => return Err(forbid("guest keys can't register directories on the hosts")),
             Source::Rclone { .. } => return Err(forbid("guest keys can't use the hosts' rclone remotes")),
-            Source::Hf { secret: Some(n), .. } if !sess.may_use_secret(&s, n)? => return Err(forbid("that secret isn't yours")),
             Source::JobOutputs { job, .. } => sess.require_job(&load_job(&s, *job)?)?,
             _ => {}
         }
     }
     let name = req.name.clone();
-    let (row, new) = s.sched.register_dataset(req).await?;
+    let (row, new) = s.sched.register_dataset(req, &sess.fingerprint).await?;
     s.sched.store.claim("dataset", &name, &sess.fingerprint)?;
     let mut v = dataset_json(&s.tz, &row);
     v["new_version"] = new.into();

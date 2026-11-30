@@ -133,6 +133,16 @@ async fn serve() -> Result<()> {
     }
     let tunnels = Arc::new(transport::Tunnels::default());
     let secrets = Arc::new(secrets::Secrets::new(paths.secrets_dir()));
+    {
+        // Owner keys: those named in `owners`, or every key when it's unset.
+        let keys: Vec<String> = users::list(&paths.allowed_signers())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|u| cfg.owners.is_empty() || cfg.owners.contains(&u.name))
+            .map(|u| u.fingerprint)
+            .collect();
+        secrets.migrate(&store, &keys, cfg.registry.secret.as_deref()).context("moving secrets into per-key namespaces")?;
+    }
     let mut backends: Vec<Arc<dyn Backend>> = Vec::new();
     for b in &cfg.backends {
         backends.push(match b.kind {

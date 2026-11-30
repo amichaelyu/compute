@@ -1,6 +1,7 @@
 //! Per-key access, set by the owner on the dashboard's Users page: which backends a key may
-//! use, how much it may spend on each paid one, and which of the owner's secrets its jobs may use.
+//! use, how much it may spend on each paid one, and which owner keys' secrets its jobs may use.
 
+use crate::secrets::SecretRef;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -34,11 +35,12 @@ pub struct KeyPolicy {
     /// Spend caps by paid backend name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub limits: BTreeMap<String, SpendLimit>,
-    /// Secrets shared with a guest key: its jobs (and Hugging Face datasets) may use them by
-    /// name, and `GET /v1/secrets` lists them, but it can't replace or delete them. The values
-    /// reach the job's environment, so the guest can read them there.
+    /// Owner keys' secrets shared with this key: its jobs (and Hugging Face datasets) may use
+    /// them by name, and `GET /v1/secrets` lists them, but it can't replace or delete them. The
+    /// values reach the job's environment, so the key's user can read them there. Each names
+    /// whose secret it is, so a share can't come to mean someone else's secret of that name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub secrets: Vec<String>,
+    pub secrets: Vec<SecretRef>,
 }
 
 impl KeyPolicy {

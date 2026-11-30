@@ -247,7 +247,8 @@ impl Scheduler {
         if self.logged_in(backend.name()) {
             return Ok(());
         }
-        let (Some(user), Some(pass)) = (self.secrets.value(secret, "REGISTRY_USERNAME")?, self.secrets.value(secret, "REGISTRY_PASSWORD")?) else {
+        let login = crate::secrets::SecretRef { key: crate::secrets::DAEMON.into(), name: secret.clone() };
+        let (Some(user), Some(pass)) = (self.secrets.value(&login, "REGISTRY_USERNAME")?, self.secrets.value(&login, "REGISTRY_PASSWORD")?) else {
             tracing::warn!("secret {secret} lacks REGISTRY_USERNAME/REGISTRY_PASSWORD; skipping docker login on {}", backend.name());
             return Ok(());
         };
