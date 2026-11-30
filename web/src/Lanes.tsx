@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import type { BackendSummary, JobRow, QueuedJob } from "./api";
 import { ms, when, who } from "./util";
 
@@ -22,6 +22,8 @@ const MAX_AHEAD = 72 * HOUR;
 const MIN_HOUR_PX = 64;
 /** How far the Earlier/Later buttons move the view. */
 const STEP = 3 * HOUR;
+/** How near (px) the view must sit to its home position to follow now as time passes. */
+const HOME_SLOP_PX = 4;
 const MAX_ROWS = 5;
 
 type Bar = {
@@ -172,11 +174,14 @@ export function Lanes({
     const el = scroller.current;
     if (!el) return;
     leftTime.current = start + (el.scrollLeft / hourPx) * HOUR;
-    setAtNow(Math.abs(leftTime.current - home()) < HOUR / 2);
+    // Only the home position itself counts. With a wider margin (it was half an hour), the
+    // follow below snapped a view the user had scrolled a little way back home on the next
+    // tick, and cut off touch and trackpad momentum mid-fling.
+    setAtNow(Math.abs(el.scrollLeft - ((home() - start) / HOUR) * hourPx) <= HOME_SLOP_PX);
   };
   const scrollTo = (t: number) => scroller.current?.scrollTo({ left: ((t - start) / HOUR) * hourPx, behavior: "smooth" });
   // Keep following now while the view sits at its home position.
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (atNow && leftTime.current !== null && scroller.current) {
       leftTime.current = home();
       scroller.current.scrollLeft = ((leftTime.current - start) / HOUR) * hourPx;
