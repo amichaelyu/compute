@@ -363,7 +363,11 @@ impl Ui {
                     "cancelled" => ("idle", None, format!("#{id} cancelled: {title}")),
                     s if fmt::active(s) => {
                         let where_ = j["backend"].as_str().map(|b| format!(" on {b}")).unwrap_or_default();
-                        let left = if s == "running" { format!(", {} left", t.left) } else { String::new() };
+                        let left = match fmt::stage(j) {
+                            _ if s == "running" => format!(", {} left", t.left),
+                            Some(stage) => format!(" ({stage})"),
+                            None => String::new(),
+                        };
                         ("working", t.used.map(|u| (u * 100.0) as u8), format!("#{id} {s}{where_}{left}: {title}"))
                     }
                     s => ("error", None, format!("#{id} {s}: {title}")),

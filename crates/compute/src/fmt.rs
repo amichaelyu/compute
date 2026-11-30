@@ -54,6 +54,12 @@ pub fn tone(state: &str) -> &'static str {
     }
 }
 
+/// What a staging cloud job is doing now: "asking lambda for H100 (80 GB SXM5) x1", "waiting for
+/// lambda to assign the GPUs" (booting), "setting up the machine", "copying code".
+pub fn stage(j: &Value) -> Option<&str> {
+    j["stage"].as_str().filter(|_| j["state"] == "staging")
+}
+
 /// Start, finish, elapsed and time left for a job (a row from the list or a full job).
 pub struct Times {
     pub start: String,
@@ -85,8 +91,9 @@ pub fn times(j: &Value) -> Times {
         let used = (limit > 0).then(|| ((now - s).num_seconds() as f64 / limit as f64).clamp(0.0, 1.0));
         (format!("by {}", clock(end)), dur((now - s).num_seconds()), dur((end - now).num_seconds()), used)
     } else if active(state) {
-        let left = match est_start {
-            Some(e) if e > now => format!("starts in {}", dur((e - now).num_seconds())),
+        let left = match (stage(j), est_start) {
+            (Some(s), _) => s.to_string(),
+            (None, Some(e)) if e > now => format!("starts in {}", dur((e - now).num_seconds())),
             _ => "starting".into(),
         };
         (est_finish.map(|e| format!("~{}", clock(e))).unwrap_or_else(dash), dash(), left, None)
