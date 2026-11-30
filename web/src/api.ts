@@ -58,7 +58,10 @@ export interface Job extends Omit<JobRow, "time_s" | "cost_usd" | "usd_per_hour"
   datasets?: string[];
   image?: string | null;
   max_cost_usd?: number | null;
+  /** Cloud jobs: so far while the instance runs, else the final cost. */
   cost_usd?: number | null;
+  /** Cloud jobs: so far plus the rate up to the expected end; the final cost once ended. */
+  estimated_cost_usd?: number | null;
   usd_per_hour?: number;
 }
 
@@ -260,6 +263,17 @@ export interface Metrics {
   history: Sample[];
   requested: { cpus: number; mem_mb: number; gpus: number };
 }
+/** Where a dataset version came from; only the Hugging Face kind is read by the dashboard. */
+export interface DatasetSource {
+  hf?: { repo: string; revision: string; repo_type?: string | null; commit?: string | null };
+  [kind: string]: unknown;
+}
+export interface DatasetDetail {
+  name: string;
+  versions: { version: string; source: DatasetSource }[];
+}
+export const getDataset = (name: string) => api<DatasetDetail>(`/v1/datasets/${encodeURIComponent(name)}`);
+
 /** `history`: how many past samples to include, oldest first (none by default). */
 export const getMetrics = (id: number, history = 0) =>
   api<Metrics>(`/v1/jobs/${id}/metrics${history ? `?history=${history}` : ""}`);

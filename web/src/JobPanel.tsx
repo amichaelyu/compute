@@ -1,11 +1,13 @@
-import { useEffect, useRef, useState } from "react";
-import { ApiError, type Job, cancelJob, getJob, getLogs, getMetrics, isActive, outputsUrl } from "./api";
+import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
+import { ApiError, type DatasetSource, type Job, cancelJob, getDataset, getJob, getLogs, getMetrics, isActive, outputsUrl } from "./api";
 import { Meter } from "./Meter";
 import { State } from "./State";
 import { JobTemps, TREND } from "./Temps";
 import { dateClock, dur, ms, usePoll, when, who } from "./util";
 
 const LOG_CAP = 2_000_000; // characters kept in the browser
+
+const usd = (n: number) => `$${n.toFixed(2)}`;
 
 function useLog(id: number, active: boolean) {
   const [text, setText] = useState("");
@@ -86,23 +88,63 @@ function deps(job: Job): string | null {
   return parts.length ? parts.join(", ") : null;
 }
 
+/** A Hugging Face dataset's page at the commit it was registered at; null for other sources. */
+function hfUrl(src: DatasetSource | undefined): string | null {
+  const h = src?.hf;
+  if (!h?.repo) return null;
+  const kind = h.repo_type === "dataset" ? "datasets/" : h.repo_type === "space" ? "spaces/" : "";
+  return `https://huggingface.co/${kind}${h.repo}/tree/${encodeURIComponent(h.commit ?? h.revision)}`;
+}
+
+/** The job's datasets, each linked to Hugging Face when that's where it came from. */
+function Datasets({ specs }: { specs: string[] }) {
+  const names = [...new Set(specs.map((d) => d.split("@")[0]!))];
+  const { data } = usePoll(
+    async () => Object.fromEntries(await Promise.all(names.map(async (n) => [n, await getDataset(n).catch(() => null)] as const))),
+    300_000,
+    [names.join(",")],
+  );
+  return (
+    <>
+      {specs.map((spec, i) => {
+        const [name, version] = spec.split("@");
+        const v = data?.[name!]?.versions.find((x) => x.version === version);
+        const url = hfUrl(v?.source);
+        return (
+          <span key={spec}>
+            {i > 0 && ", "}
+            {url ? (
+              <a href={url} target="_blank" rel="noreferrer" title={`${v!.source.hf!.repo} on Hugging Face`}>
+                {spec}
+              </a>
+            ) : (
+              spec
+            )}
+          </span>
+        );
+      })}
+    </>
+  );
+}
+
+/** A cloud job's placement line ("A40 x1 at $0.59/h on runpod (estimated $1.19)"): the GPU rows
+ * and the cost already say it. */
+const placementLine = (reason: string | null) => reason != null && / at \$[\d.]+\/h on /.test(reason);
+
 function Facts({ job, now }: { job: Job; now: number }) {
   const r = job.resources;
   const started = ms(job.started_at);
   const ended = ms(job.ended_at);
   const estStart = ms(job.estimated_start);
   const estEnd = ms(job.estimated_finish);
-  const res = [
-    `${r.cpus} CPU`,
-    `${r.mem_gb % 1 ? r.mem_gb.toFixed(1) : r.mem_gb} GB`,
-    r.gpus ? `${r.gpus} GPU${r.gpu_type ? ` (${r.gpu_type})` : ""}` : null,
-    `${dur(r.time_s)} limit`,
-    r.regions?.length ? `in ${r.regions.join(" or ")}` : null,
-  ].filter(Boolean);
-  const rows: [string, string | null][] = [
+  const rows: [string, ReactNode][] = [
     ["Runs on", job.backend],
-    ["Why there", job.reason],
-    ["Resources", res.join(", ")],
+    ["Why there", placementLine(job.reason) ? null : job.reason],
+    ["GPU", r.gpus ? `${r.gpus}× ${r.gpu_type ?? "any type"}` : null],
+    ["CPU", `${r.cpus} cores`],
+    ["Memory", `${r.mem_gb % 1 ? r.mem_gb.toFixed(1) : r.mem_gb} GB`],
+    ["Time limit", dur(r.time_s)],
+    ["Regions", r.regions?.length ? r.regions.join(" or ") : null],
     ["Submitted", dateClock(ms(job.created_at), now)],
     [
       "Started",
@@ -122,16 +164,17 @@ function Facts({ job, now }: { job: Job; now: number }) {
       "Inputs",
       job.inputs?.length ? job.inputs.map((i) => `${i.as} from job ${i.from_job}${i.glob ? ` (${i.glob})` : ""}`).join(", ") : null,
     ],
-    ["Datasets", job.datasets?.length ? job.datasets.join(", ") : null],
+    ["Datasets", job.datasets?.length ? <Datasets specs={job.datasets} /> : null],
     ["Image", job.image ?? null],
+    ["Hourly cost", job.usd_per_hour != null ? `${usd(job.usd_per_hour)}/h` : null],
+    [isActive(job.state) ? "Cost so far" : "Cost", job.cost_usd != null ? usd(job.cost_usd) : null],
     [
-      "Cost",
-      job.cost_usd != null
-        ? `$${job.cost_usd.toFixed(2)}`
-        : job.usd_per_hour != null
-          ? `$${job.usd_per_hour.toFixed(2)}/h, capped at $${job.max_cost_usd ?? "?"}`
-          : null,
+      "Estimated cost",
+      isActive(job.state) && job.estimated_cost_usd != null
+        ? `${usd(job.estimated_cost_usd)}${job.max_cost_usd != null ? `, capped at ${usd(job.max_cost_usd)}` : ""}`
+        : null,
     ],
+    ["Cost cap", job.max_cost_usd != null && !(isActive(job.state) && job.estimated_cost_usd != null) ? usd(job.max_cost_usd) : null],
     ["Secrets", job.secrets.length ? job.secrets.join(", ") : null],
     ["Retries left", job.retries_left ? String(job.retries_left) : null],
     ["Submitted by", who(job.submitted_by)],
@@ -214,12 +257,22 @@ function Usage({ job }: { job: Job }) {
         </dd>
       </div>
       {s.gpus.map((g) => (
-        <div key={g.index}>
-          <dt>GPU {g.index}</dt>
-          <dd>
-            <Meter tone="gpu" used={g.util_pct ?? 0} total={100} text={`${g.util_pct ?? "?"}%, ${gb(g.mem_used_mb ?? 0)} of ${gb(g.mem_total_mb ?? 0)}${g.power_w != null ? `, ${Math.round(g.power_w)} W` : ""}`} />
-          </dd>
-        </div>
+        <Fragment key={g.index}>
+          <div>
+            <dt>GPU {g.index}</dt>
+            <dd>
+              <Meter tone="gpu" used={g.util_pct ?? 0} total={100} text={`${g.util_pct ?? "?"}% busy${g.power_w != null ? `, ${Math.round(g.power_w)} W` : ""}`} />
+            </dd>
+          </div>
+          {g.mem_total_mb != null && (
+            <div>
+              <dt>GPU {g.index} VRAM</dt>
+              <dd>
+                <Meter tone="gpu" used={g.mem_used_mb ?? 0} total={g.mem_total_mb} text={`${gb(g.mem_used_mb ?? 0)} of ${gb(g.mem_total_mb)}`} />
+              </dd>
+            </div>
+          )}
+        </Fragment>
       ))}
       <JobTemps job={job} latest={s} history={data.history} />
       {s.gpus.length > 0 && (

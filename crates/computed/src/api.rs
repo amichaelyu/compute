@@ -271,6 +271,7 @@ const GUEST_RESTRICTIONS: &[&str] = &[
 
 /// Changes within v1 that a running agent should know about, newest first.
 const CHANGES: &[(&str, &str)] = &[
+    ("2026-11-29", "GET /v1/jobs/{id} of a cloud job: cost_usd is the cost so far while its instance runs (it was null until the end), and estimated_cost_usd is that plus usd_per_hour up to estimated_finish (the final cost once it ends)."),
     ("2026-11-27", "Temperatures: GET /v1/backends/{name} on a local host has availability.temperature, {cpu_c, cpu_speed_limit_pct, gpus: [{index, temp_c}]} (cpu_c on Linux; macOS has no unprivileged CPU sensor and reports cpu_speed_limit_pct, 100 unless thermal throttling), or null without sensors. GPU samples in GET /v1/jobs/{id}/metrics carry temp_c (from jobs whose runner started after this change)."),
     ("2026-11-27", "A staging job on a cloud backend carries `stage`, what it is doing now: \"asking lambda for H100 (80 GB SXM5) x1\", \"waiting for lambda to assign the GPUs\" (the instance is booting), \"setting up the machine\", \"copying code\"."),
     ("2026-11-27", "resources.regions pins a cloud job to regions or data centres, any of those listed: RunPod data centres (\"US-CA-2\") and Lambda regions (\"us-west-1\"), matched case-insensitively against what each provider reports. Only RunPod and Lambda take such a job; local hosts, Slurm and Modal refuse it. GET /v1/backends/{name} availability.gpu_stock lists, per GPU type in stock, `regions` where it is. PATCH /v1/jobs/{id} can set resources.regions (null clears it)."),
@@ -913,13 +914,7 @@ async fn list_jobs(State(s): State<AppState>, _sess: Session, Query(q): Query<Li
         .store
         .costs_since(DateTime::<Utc>::UNIX_EPOCH)?
         .into_iter()
-        .map(|(id, _, rate, started, ended, cost)| {
-            let usd = match (ended, cost) {
-                (Some(_), Some(c)) => c,
-                (_, prior) => prior.unwrap_or(0.0) + rate * (ended.unwrap_or(now) - started).num_seconds().max(0) as f64 / 3600.0,
-            };
-            (id, (rate, usd))
-        })
+        .map(|(id, _, rate, started, ended, cost)| (id, (rate, billed(rate, started, ended, cost, now))))
         .collect();
     let mut out = Vec::with_capacity(jobs.len());
     for j in &jobs {
@@ -932,6 +927,15 @@ async fn list_jobs(State(s): State<AppState>, _sess: Session, Query(q): Query<Li
         out.push(v);
     }
     Ok(Json(json!({"jobs": out})))
+}
+
+/// What a cloud job's cost row comes to at `now`: its final cost once ended, else earlier
+/// attempts plus the rate since this instance started.
+fn billed(rate: f64, started: DateTime<Utc>, ended: Option<DateTime<Utc>>, cost: Option<f64>, now: DateTime<Utc>) -> f64 {
+    match (ended, cost) {
+        (Some(_), Some(c)) => c,
+        (_, prior) => prior.unwrap_or(0.0) + rate * (ended.unwrap_or(now) - started).num_seconds().max(0) as f64 / 3600.0,
+    }
 }
 
 #[derive(Deserialize)]
@@ -947,9 +951,14 @@ async fn get_job(State(s): State<AppState>, sess: Session, Path(id): Path<i64>, 
     let j = load_job(&s, id)?;
     let mut v = job_view(&s.tz, &j, q.verbose.unwrap_or(0) > 0, &sess);
     add_people(&s, &j, &mut v, &mut HashMap::new())?;
-    if let Some((rate, cost)) = s.sched.store.cost_of(id)? {
+    if let Some((_, _, rate, started, ended, cost)) = s.sched.store.cost_of(id)? {
+        let now = Utc::now();
+        let so_far = billed(rate, started, ended, cost, now);
+        // Until it ends: what's billed so far, plus the rate up to its expected end.
+        let left_h = if ended.is_some() { 0.0 } else { j.est_finish.map_or(0, |f| (f - now).num_seconds().max(0)) as f64 / 3600.0 };
         v["usd_per_hour"] = rate.into();
-        v["cost_usd"] = cost.map(round2).into();
+        v["cost_usd"] = round2(so_far).into();
+        v["estimated_cost_usd"] = round2(so_far + rate * left_h).into();
     }
     v["snapshot_created_at"] = s.sched.store.snapshot_created(&j.snapshot)?.map(|t| fmt(&s.tz, t)).into();
     if let Some((at, why)) = s.sched.store.outputs_deleted(id)? {

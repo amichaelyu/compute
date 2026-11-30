@@ -1015,10 +1015,16 @@ impl Store {
     }
 
     /// `(rate, cost)` of one job's cloud record.
-    pub fn cost_of(&self, job_id: i64) -> Result<Option<(f64, Option<f64>)>> {
+    /// One job's cost row, shaped like `costs_since`'s.
+    pub fn cost_of(&self, job_id: i64) -> Result<Option<CostRow>> {
         let c = self.conn();
-        Ok(c.query_row("SELECT rate_usd_h, cost_usd FROM cloud_costs WHERE job_id = ?1", params![job_id], |r| Ok((r.get(0)?, r.get(1)?)))
-            .optional()?)
+        Ok(c.query_row(
+            "SELECT job_id, backend, rate_usd_h, started_at, ended_at, \
+             CASE WHEN ended_at IS NULL AND prior_usd > 0 THEN prior_usd ELSE cost_usd END FROM cloud_costs WHERE job_id = ?1",
+            params![job_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, parse_ts(r.get(3)?).unwrap_or_else(Utc::now), parse_ts(r.get(4)?), r.get(5)?)),
+        )
+        .optional()?)
     }
 
     /// `costs_since`, limited to the jobs one key submitted.
