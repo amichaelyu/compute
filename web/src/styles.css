@@ -180,7 +180,7 @@ button {
 
 /* ---------------------------------------------------------------- lanes */
 
-/* Status lines above the schedule: cloud spend, then temperatures. */
+/* Status lines above the schedule: cloud spend. */
 .strips {
   display: grid;
   gap: 0.6rem;
@@ -243,7 +243,7 @@ button {
   color: var(--failed);
 }
 
-.temp-hot b::after {
+.temp.temp-hot b::after {
   content: " hot";
   font-weight: 700;
 }
@@ -1568,6 +1568,14 @@ header > .skel,
   .strip .meter {
     width: 5rem;
   }
+  /* Temperatures: the trend line gives way so name, value and gauge fit beside the label. */
+  .temps {
+    grid-template-columns: max-content max-content minmax(2.5rem, 1fr);
+    gap: 0.3rem 0.6rem;
+  }
+  .temps .ttrend {
+    display: none;
+  }
   .backends {
     gap: 2rem;
   }
@@ -1826,6 +1834,104 @@ header > .skel,
 .usage-wait {
   margin: 0 0 0.75rem;
   font-size: 0.875rem;
+}
+
+/* A running job's temperatures: name, value, a 20-100 °C gauge with the warm and hot marks,
+   and the recent trend. Columns line up across sensors. */
+.temps {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  grid-template-columns: max-content max-content minmax(3rem, 7rem) minmax(2.5rem, 5rem);
+  align-items: center;
+  gap: 0.3rem 0.75rem;
+}
+
+.temps li {
+  display: grid;
+  grid-column: 1 / -1;
+  grid-template-columns: subgrid;
+  align-items: center;
+}
+
+.temps-name {
+  color: var(--graphite);
+}
+
+.temps-value {
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.temps-flag {
+  margin-left: 0.4rem;
+  padding: 0 0.3rem;
+  border-radius: 0.2rem;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--paper);
+  background: var(--failed);
+}
+
+.tgauge {
+  position: relative;
+  display: block;
+  height: 0.55rem;
+  border-radius: 0.3rem;
+  background: color-mix(in srgb, var(--rule) 70%, transparent);
+  overflow: hidden;
+}
+
+.tgauge-fill {
+  position: absolute;
+  inset: 0 auto 0 0;
+  border-radius: inherit;
+  background: var(--graphite);
+}
+
+/* The warm and hot marks: thin notches in the track. */
+.tgauge-mark {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  margin-left: -1px;
+  background: var(--waiting);
+  opacity: 0.8;
+}
+
+.tgauge-mark-hot {
+  background: var(--failed);
+}
+
+.ttrend {
+  display: block;
+  width: 100%;
+  height: 1.1rem;
+  color: var(--graphite);
+}
+
+.temps .temp-warm .temps-value,
+.temps .temp-warm .ttrend {
+  color: var(--waiting);
+}
+
+.temps .temp-hot .temps-value,
+.temps .temp-hot .ttrend {
+  color: var(--failed);
+}
+
+.tgauge.temp-warm .tgauge-fill {
+  background: var(--waiting);
+}
+
+.tgauge.temp-hot .tgauge-fill {
+  background: var(--failed);
 }
 
 /* Slurm jobs submitted outside compute: outlined, not filled. */

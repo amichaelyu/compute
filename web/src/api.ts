@@ -260,7 +260,9 @@ export interface Metrics {
   history: Sample[];
   requested: { cpus: number; mem_mb: number; gpus: number };
 }
-export const getMetrics = (id: number) => api<Metrics>(`/v1/jobs/${id}/metrics`);
+/** `history`: how many past samples to include, oldest first (none by default). */
+export const getMetrics = (id: number, history = 0) =>
+  api<Metrics>(`/v1/jobs/${id}/metrics${history ? `?history=${history}` : ""}`);
 
 /** Cloud spend: the hourly limit, what's running against it, and this month's total. */
 export interface Budget {

@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { ApiError, type Job, cancelJob, getJob, getLogs, getMetrics, isActive, outputsUrl } from "./api";
 import { Meter } from "./Meter";
 import { State } from "./State";
+import { JobTemps, TREND } from "./Temps";
 import { dateClock, dur, ms, usePoll, when, who } from "./util";
 
 const LOG_CAP = 2_000_000; // characters kept in the browser
@@ -191,7 +192,7 @@ function CancelButton({ job, onDone }: { job: Job; onDone: () => void }) {
 
 /** Live resource use of a running job, as bars of used against what it asked for. */
 function Usage({ job }: { job: Job }) {
-  const { data } = usePoll(() => getMetrics(job.id), 10_000, [job.id]);
+  const { data } = usePoll(() => getMetrics(job.id, TREND), 10_000, [job.id]);
   const s = data?.latest;
   if (!s) return <p className="muted usage-wait">Waiting for the first usage sample…</p>;
   const r = job.resources;
@@ -216,10 +217,11 @@ function Usage({ job }: { job: Job }) {
         <div key={g.index}>
           <dt>GPU {g.index}</dt>
           <dd>
-            <Meter tone="gpu" used={g.util_pct ?? 0} total={100} text={`${g.util_pct ?? "?"}%, ${gb(g.mem_used_mb ?? 0)} of ${gb(g.mem_total_mb ?? 0)}${g.power_w != null ? `, ${Math.round(g.power_w)} W` : ""}${g.temp_c != null ? `, ${g.temp_c} °C` : ""}`} />
+            <Meter tone="gpu" used={g.util_pct ?? 0} total={100} text={`${g.util_pct ?? "?"}%, ${gb(g.mem_used_mb ?? 0)} of ${gb(g.mem_total_mb ?? 0)}${g.power_w != null ? `, ${Math.round(g.power_w)} W` : ""}`} />
           </dd>
         </div>
       ))}
+      <JobTemps job={job} latest={s} history={data.history} />
       {s.gpus.length > 0 && (
         <div>
           <dt>Power</dt>
