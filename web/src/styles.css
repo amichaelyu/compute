@@ -954,8 +954,9 @@ header > .skel,
 
 .log-head {
   display: flex;
-  justify-content: space-between;
+  flex-wrap: wrap;
   align-items: baseline;
+  gap: 0.4rem 0.75rem;
   margin-bottom: 0.4rem;
 }
 
@@ -963,9 +964,54 @@ header > .skel,
   font-size: 1rem;
 }
 
-.log-head span {
+.log-status,
+.log-count,
+.log-note,
+.log-error {
   color: var(--graphite);
   font-size: 0.8125rem;
+}
+
+.log-error {
+  color: var(--failed);
+  overflow-wrap: anywhere;
+}
+
+.log-tools {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-left: auto;
+}
+
+.log-find {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+  margin-bottom: 0.4rem;
+}
+
+.log-find input[type="search"] {
+  flex: 1 1 12rem;
+  min-width: 0;
+  width: auto;
+  padding: 0.25rem 0.5rem;
+}
+
+.log-count {
+  min-width: 6.5rem;
+}
+
+.log-note {
+  flex-basis: 100%;
+}
+
+.log-body {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .log pre {
@@ -979,8 +1025,45 @@ header > .skel,
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   overflow-y: auto;
+  overscroll-behavior: contain;
   max-height: 60vh;
   min-height: 8rem;
+}
+
+.log-end {
+  position: absolute;
+  right: 1.25rem;
+  bottom: 0.75rem;
+  background: var(--raised);
+  box-shadow: 0 1px 4px rgb(0 0 0 / 0.15);
+}
+
+::highlight(log-match) {
+  background-color: color-mix(in srgb, var(--waiting) 35%, transparent);
+  color: inherit;
+}
+
+::highlight(log-current) {
+  background-color: var(--waiting);
+  color: var(--paper);
+}
+
+/* Full screen: the log covers the window, its text filling everything under the toolbar. */
+.log-full {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  background: var(--raised);
+  padding: 0.75rem 1.5rem calc(1rem + env(safe-area-inset-bottom));
+}
+
+.log-full .log-body {
+  flex: 1;
+}
+
+.log-full pre {
+  flex: 1;
+  max-height: none;
 }
 
 /* ---------------------------------------------------------------- backends */
@@ -1594,6 +1677,26 @@ header > .skel,
   .panel-top .btn,
   .actions .btn {
     padding: 0.45rem 0.9rem;
+  }
+  /* Log: the tools go on their own row, full screen gives the text the whole width. */
+  .log-tools {
+    flex-basis: 100%;
+    margin-left: 0;
+  }
+  .log-find .btn {
+    min-width: 2.25rem;
+  }
+  .log-count {
+    min-width: 0;
+  }
+  .log-find input[type="search"] {
+    flex-basis: 6rem;
+  }
+  .log-full {
+    padding: 0.5rem 0.5rem calc(0.5rem + env(safe-area-inset-bottom));
+  }
+  .log-full pre {
+    padding: 0.5rem;
   }
   /* GPU price lists: the spec column gives way first, so long names don't push the page wide. */
   .hw-price-cols {

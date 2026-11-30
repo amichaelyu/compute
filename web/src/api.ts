@@ -224,8 +224,20 @@ export async function listWorkingJobs(): Promise<JobRow[]> {
 }
 
 export const getJob = (id: number) => api<Job>(`/v1/jobs/${id}`);
-export const getLogs = (id: number, offset: number) =>
-  api<LogChunk>(`/v1/jobs/${id}/logs?offset=${offset}&max_bytes=262144`);
+export const getLogs = (id: number, offset: number, maxBytes = 262144) =>
+  api<LogChunk>(`/v1/jobs/${id}/logs?offset=${offset}&max_bytes=${maxBytes}`);
+
+/** The whole log as it stands now, 1 MB per request. `progress` gets the bytes read so far. */
+export async function fetchWholeLog(id: number, progress?: (bytes: number) => void): Promise<string[]> {
+  const parts: string[] = [];
+  for (let offset = 0; ; ) {
+    const c = await getLogs(id, offset, 1_048_576);
+    parts.push(c.data);
+    progress?.(c.next_offset);
+    if (!c.data || c.next_offset >= (c.size ?? 0)) return parts;
+    offset = c.next_offset;
+  }
+}
 export const cancelJob = (id: number) =>
   api<{ cancelled: number; errors: string[] }>(`/v1/jobs/${id}/cancel`, { method: "POST" });
 

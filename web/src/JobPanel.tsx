@@ -1,5 +1,5 @@
-import { Fragment, type ReactNode, useEffect, useRef, useState } from "react";
-import { ApiError, type DatasetSource, type Job, cancelJob, getDataset, getJob, getLogs, getMetrics, isActive, outputsUrl } from "./api";
+import { Fragment, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { ApiError, type DatasetSource, type Job, cancelJob, fetchWholeLog, getDataset, getJob, getLogs, getMetrics, isActive, outputsUrl } from "./api";
 import { Meter } from "./Meter";
 import { State } from "./State";
 import { JobTemps, TREND } from "./Temps";
@@ -12,10 +12,12 @@ const usd = (n: number) => `$${n.toFixed(2)}`;
 function useLog(id: number, active: boolean) {
   const [text, setText] = useState("");
   const [done, setDone] = useState(false);
+  const [trimmed, setTrimmed] = useState(false);
   const offset = useRef(0);
   useEffect(() => {
     setText("");
     setDone(false);
+    setTrimmed(false);
     offset.current = 0;
   }, [id]);
   useEffect(() => {
@@ -29,7 +31,13 @@ function useLog(id: number, active: boolean) {
           const c = await getLogs(id, offset.current);
           if (!alive) return;
           offset.current = c.next_offset;
-          if (c.data) setText((t) => (t + c.data).slice(-LOG_CAP));
+          if (c.data)
+            setText((t) => {
+              const all = t + c.data;
+              if (all.length <= LOG_CAP) return all;
+              setTrimmed(true);
+              return all.slice(-LOG_CAP);
+            });
           if (c.eof) {
             setDone(true);
             return;
@@ -47,33 +55,230 @@ function useLog(id: number, active: boolean) {
       clearTimeout(timer);
     };
   }, [id, active, done]);
-  return { text, done };
+  return { text, done, trimmed };
+}
+
+const MAX_MATCHES = 10_000;
+
+const ANSI = /\x1b\[[0-9;?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-_]/g;
+
+/** The log as a terminal would show it: no escape codes, and each line only as it was last
+ * redrawn after a carriage return (progress bars), not every frame of it. */
+function screen(raw: string): string {
+  const text = raw.replace(ANSI, "");
+  if (!text.includes("\r")) return text;
+  return text
+    .split("\n")
+    .map((line) => {
+      if (!line.includes("\r")) return line;
+      const frames = line.split("\r");
+      for (let i = frames.length - 1; i >= 0; i--) if (frames[i]) return frames[i];
+      return "";
+    })
+    .join("\n");
+}
+
+/** Where `query` occurs in `text`, ignoring case: start offsets, at most MAX_MATCHES. */
+function findAll(text: string, query: string): number[] {
+  if (!query) return [];
+  const re = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+  const out: number[] = [];
+  for (let m; out.length < MAX_MATCHES && (m = re.exec(text)); ) out.push(m.index);
+  return out;
+}
+
+/** The log's text node, if it holds `text` (not the "no output" placeholder). */
+function textNode(pre: HTMLPreElement | null, text: string): Text | null {
+  const n = pre?.firstChild;
+  return n instanceof Text && n.data.length === text.length ? n : null;
+}
+
+function DownloadLog({ id }: { id: number }) {
+  const [busy, setBusy] = useState<number | null>(null);
+  const [error, setError] = useState("");
+  const download = async () => {
+    setBusy(0);
+    setError("");
+    try {
+      const parts = await fetchWholeLog(id, setBusy);
+      const url = URL.createObjectURL(new Blob(parts, { type: "text/plain" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `job-${id}.log`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(null);
+    }
+  };
+  return (
+    <>
+      <button className="btn btn-small" onClick={download} disabled={busy !== null} title={error || "Download the whole log"}>
+        {busy === null ? "Download" : `${(busy / 1e6).toFixed(1)} MB`}
+      </button>
+      {error && <span className="log-error">{error}</span>}
+    </>
+  );
 }
 
 function Log({ id, active }: { id: number; active: boolean }) {
-  const { text, done } = useLog(id, active);
+  const { text: raw, done, trimmed } = useLog(id, active);
+  const text = useMemo(() => screen(raw), [raw]);
   const box = useRef<HTMLPreElement>(null);
+  const input = useRef<HTMLInputElement>(null);
   const follow = useRef(true);
+  const [following, setFollowing] = useState(true);
+  const [full, setFull] = useState(false);
+  // null while the search bar is closed.
+  const [query, setQuery] = useState<string | null>(null);
+  const [cur, setCur] = useState(0);
+  const matches = useMemo(() => findAll(text, query ?? ""), [text, query]);
+  const at = Math.min(cur, Math.max(matches.length - 1, 0));
+
   useEffect(() => {
     const el = box.current;
     if (el && follow.current) el.scrollTop = el.scrollHeight;
-  }, [text]);
+  }, [text, full]);
+
+  // The search box focuses itself as it opens (autoFocus); when it's open already, here.
+  const openSearch = () => {
+    if (!input.current) return setQuery("");
+    input.current.focus();
+    input.current.select();
+  };
+  const closeSearch = () => {
+    setQuery(null);
+    box.current?.focus();
+  };
+
+  // Cmd/Ctrl+F searches the log (a second press, from the search box, is the browser's own find);
+  // Escape closes the search, then full screen, before it reaches the panel.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && !e.altKey && e.key.toLowerCase() === "f") {
+        if (document.activeElement === input.current) return;
+        e.preventDefault();
+        openSearch();
+      } else if (e.key === "Escape" && (query !== null || full)) {
+        e.preventDefault();
+        if (query !== null) closeSearch();
+        else setFull(false);
+      }
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [query !== null, full]);
+
+  // Highlight every match, and the current one more strongly.
+  const len = query?.length ?? 0;
+  useEffect(() => {
+    const node = textNode(box.current, text);
+    if (!node || !matches.length || typeof Highlight === "undefined") return;
+    const all = new Highlight();
+    const now = new Highlight();
+    matches.forEach((m, i) => {
+      const r = new Range();
+      r.setStart(node, m);
+      r.setEnd(node, m + len);
+      (i === at ? now : all).add(r);
+    });
+    CSS.highlights.set("log-match", all);
+    CSS.highlights.set("log-current", now);
+    return () => {
+      CSS.highlights.delete("log-match");
+      CSS.highlights.delete("log-current");
+    };
+  }, [matches, at, len, text]);
+
+  // Bring the current match into view when it changes (not when more output arrives).
+  const start = matches[at];
+  useEffect(() => {
+    const el = box.current;
+    const node = textNode(el, text);
+    if (!el || !node || start === undefined) return;
+    const r = new Range();
+    r.setStart(node, start);
+    r.setEnd(node, start + len);
+    const top = r.getBoundingClientRect().top - el.getBoundingClientRect().top;
+    if (top < 0 || top > el.clientHeight - 24) el.scrollTop += top - el.clientHeight / 3;
+  }, [start, len, full]);
+
+  const step = (d: number) => matches.length && setCur((at + d + matches.length) % matches.length);
+  const toEnd = () => {
+    const el = box.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  };
+
   return (
-    <div className="log">
+    <div className={full ? "log log-full" : "log"}>
       <div className="log-head">
         <h3>Log</h3>
-        <span>{done ? "complete" : active ? "following new output" : ""}</span>
+        <span className="log-status">{done ? "complete" : active ? "following new output" : ""}</span>
+        <div className="log-tools">
+          <button className="btn btn-small" onClick={openSearch} title="Search the log (⌘F / Ctrl+F)">
+            Find
+          </button>
+          {text && <DownloadLog id={id} />}
+          <button className="btn btn-small" onClick={() => setFull((f) => !f)} aria-pressed={full}>
+            {full ? "Exit full screen" : "Full screen"}
+          </button>
+        </div>
       </div>
-      <pre
-        ref={box}
-        tabIndex={0}
-        onScroll={(e) => {
-          const el = e.currentTarget;
-          follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
-        }}
-      >
-        {text || (active ? "No output yet." : "This job wrote no output.")}
-      </pre>
+      {query !== null && (
+        <div className="log-find" role="search">
+          <input
+            ref={input}
+            autoFocus
+            type="search"
+            aria-label="Search the log"
+            placeholder="Search the log"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              setCur(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                step(e.shiftKey ? -1 : 1);
+              }
+            }}
+          />
+          <span className="log-count" aria-live="polite">
+            {query ? (matches.length ? `${at + 1} of ${matches.length}${matches.length === MAX_MATCHES ? "+" : ""}` : "no matches") : ""}
+          </span>
+          <button className="btn btn-small" onClick={() => step(-1)} disabled={!matches.length} aria-label="Previous match">
+            ↑
+          </button>
+          <button className="btn btn-small" onClick={() => step(1)} disabled={!matches.length} aria-label="Next match">
+            ↓
+          </button>
+          <button className="btn btn-small" onClick={closeSearch} aria-label="Close search">
+            ×
+          </button>
+          {trimmed && <span className="log-note">Searching the last {(LOG_CAP / 1e6).toFixed(0)}M characters; download the log for all of it.</span>}
+        </div>
+      )}
+      <div className="log-body">
+        <pre
+          ref={box}
+          tabIndex={0}
+          onScroll={(e) => {
+            const el = e.currentTarget;
+            follow.current = el.scrollHeight - el.scrollTop - el.clientHeight < 40;
+            setFollowing(follow.current);
+          }}
+        >
+          {text || (active ? "No output yet." : "This job wrote no output.")}
+        </pre>
+        {!following && text && (
+          <button className="btn btn-small log-end" onClick={toEnd}>
+            Jump to end ↓
+          </button>
+        )}
+      </div>
     </div>
   );
 }
@@ -308,7 +513,7 @@ export function JobPanel({ id, now }: { id: number; now: number }) {
   const { data: job, error, refresh } = usePoll(() => getJob(id), 3000, [id]);
   const close = () => (location.hash = "#/");
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && close();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
