@@ -18,7 +18,7 @@ export interface CardState {
   spin: number;
   /** The user's colour, any CSS colour. */
   color: string;
-  /** Staging: drawn as a ghost; idle: fans stopped. */
+  /** Staging: fans stopped, no glow (the page fades the whole canvas); idle: fans stopped. */
   ghost: boolean;
   idle: boolean;
   hover: boolean;
@@ -656,13 +656,12 @@ export function buildCard(initial: CardState): Card {
   const hfov = 2 * Math.atan(Math.tan(vfov / 2) * 2.15);
   const fitW = (size.x * 0.5 + size.z * 0.25) / Math.tan(hfov / 2);
   const fitH = (size.y * 0.5 + size.z * 0.45) / Math.tan(vfov / 2);
-  const dist = d.form === "module" ? Math.max(fitW, fitH) * 1.08 + size.z * 0.25 : Math.max(fitW, fitH) * 1.1 + 0.3;
+  const dist = d.form === "module" ? Math.max(fitW, fitH) * 0.9 : Math.max(fitW, fitH) * 1.1 + 0.3;
   // From above and in front, as in a product shot: the face, the top edge and the tail.
   const elev = THREE.MathUtils.degToRad(d.form === "module" ? 32 : 34);
   camera.position.set(dist * 0.08, Math.sin(elev) * dist, Math.cos(elev) * dist);
   camera.lookAt(0.04, (box.min.y + box.max.y) / 2 - 0.04, 0);
 
-  const ghostables = Object.values(m).filter((x) => x !== m.shadow);
   let s = initial;
   let tilt = 0;
   let angle = 0;
@@ -678,12 +677,6 @@ export function buildCard(initial: CardState): Card {
       const k = mat === m.rib ? 0.22 : d.form === "module" ? 0.18 : 0.75;
       std.emissiveIntensity = next.ghost ? 0 : next.load * next.load * k;
     }
-    for (const mat of ghostables) {
-      mat.transparent = next.ghost;
-      mat.opacity = next.ghost ? 0.22 : 1;
-      mat.needsUpdate = true;
-    }
-    m.shadow.opacity = next.ghost ? 0.08 : 0.3;
   }
   update(initial);
 

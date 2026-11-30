@@ -10,6 +10,11 @@ import { clock, usePoll, who } from "./util";
 
 const usd = (n: number) => `$${n.toFixed(2)}`;
 const gb = (mb: number) => (mb >= 1024 ? `${(mb / 1024).toFixed(mb >= 102_400 ? 0 : 1)} GB` : `${Math.round(mb)} MB`);
+/** VRAM used of total, short: "15/48 GB", "2 MB/20 GB", "1.4/8 GB" (decimals under 10 GB). */
+const vramPair = (used: number, total: number) => {
+  const g = (mb: number) => (mb / 1024).toFixed(mb >= 10_240 ? 0 : 1).replace(/\.0$/, "");
+  return used >= 1024 ? `${g(used)}/${g(total)} GB` : `${Math.round(used)} MB/${g(total)} GB`;
+};
 const watts = (w: number) => (w >= 1000 ? `${(w / 1000).toFixed(2)} kW` : `${Math.round(w)} W`);
 const flops = (tf: number) => (tf >= 1000 ? `${(tf / 1000).toFixed(2)} PFLOPS` : `${tf.toFixed(tf >= 100 ? 0 : 1)} TFLOPS`);
 const cores = (c: number) => c.toFixed(c >= 10 ? 0 : 1);
@@ -234,10 +239,18 @@ function GpuBoard({ job, gpu, slot, hue }: { job: FleetJob; gpu: FleetGpu | null
               <span key={i} className="gpu-chip" style={{ "--fill": Math.min(1, Math.max(0, lit - i)).toFixed(2) } as CSSProperties} />
             ))}
           </span>
-          <span className="gpu-mem">{gpu?.mem_total_mb ? `${gb(gpu.mem_used_mb ?? 0)} of ${gb(gpu.mem_total_mb)}` : staging ? (job.stage ?? "staging") : "VRAM –"}</span>
           <span className="gpu-foot">
-            <span>{gpu?.power_w != null ? `${Math.round(gpu.power_w)} W` : "– W"}</span>
-            {gpu?.temp_c != null ? <span className={`gpu-temp gpu-temp-${tempTone(gpu.temp_c)}`}>{gpu.temp_c} °C</span> : <span>– °C</span>}
+            {staging ? (
+              <span className="gpu-mem">{job.stage ?? "staging"}</span>
+            ) : (
+              <>
+                <span className="gpu-mem">{gpu?.mem_total_mb ? vramPair(gpu.mem_used_mb ?? 0, gpu.mem_total_mb) : "VRAM –"}</span>
+                <span className="gpu-power">
+                  {gpu?.power_w != null ? `${Math.round(gpu.power_w)} W` : "– W"}{" "}
+                  {gpu?.temp_c != null ? <span className={`gpu-temp gpu-temp-${tempTone(gpu.temp_c)}`}>{gpu.temp_c} °C</span> : "– °C"}
+                </span>
+              </>
+            )}
           </span>
         </span>
       </a>
@@ -252,7 +265,7 @@ function GpuGroup({ job, hue }: { job: FleetJob; hue: number | undefined }) {
   return (
     <section
       className="gpu-group"
-      style={{ ...userStyle(hue), "--cards": Math.min(boards.length, 4) } as CSSProperties}
+      style={{ ...userStyle(hue), "--cards": Math.min(boards.length, 8) } as CSSProperties}
       aria-label={`Job ${job.id}: ${job.title}`}
     >
       <header>

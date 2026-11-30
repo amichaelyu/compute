@@ -1629,15 +1629,16 @@ header > .skel,
 .fleet-cols {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 2.25rem;
+  gap: 1.25rem;
 }
 
-/* Each job's GPUs as a group, as wide as its boards need; small groups share a row. */
+/* Each job's GPUs as a group, as wide as its boards need; small groups share a row. Sized so
+   a busy fleet fits on one screen. */
 .fleet-gpus {
   display: flex;
   flex-wrap: wrap;
   align-items: flex-start;
-  gap: 1.75rem 1.25rem;
+  gap: 1rem 1.25rem;
   min-width: 0;
 }
 
@@ -1647,28 +1648,26 @@ header > .skel,
 }
 
 .gpu-group {
-  flex: 1 1 calc(var(--cards) * 14rem);
+  flex: 1 1 calc(var(--cards) * 10rem);
   min-width: 0;
   max-width: 100%;
 }
 
 .gpu-group > header {
   display: grid;
-  gap: 0.15rem;
-  margin-bottom: 0.9rem;
+  gap: 0.1rem;
+  margin-bottom: 0.4rem;
   padding-left: 0.7rem;
   border-left: 3px solid var(--user);
 }
 
 .gpu-group-title {
+  font-size: 0.875rem;
   font-weight: 650;
   text-decoration: none;
-  overflow-wrap: anywhere;
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
-  line-clamp: 2;
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .gpu-group-title:hover {
@@ -1679,20 +1678,20 @@ header > .skel,
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 0.1rem 1rem;
-  font-size: 0.8125rem;
+  gap: 0 0.75rem;
+  font-size: 0.75rem;
   color: var(--graphite);
 }
 
 .gpu-rack {
   list-style: none;
   margin: 0;
-  padding: 0.25rem 0.75rem 0.5rem 0;
+  padding: 0;
   display: grid;
-  /* As many columns as fit at 12.5rem (a 16.5rem maximum here would size the count by it and
-     leave a two-card group in one column); the card itself stops at 16.5rem on a wide row. */
-  grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr));
-  gap: 1.6rem 1.6rem;
+  /* As many columns as fit at 8.5rem (an 11.5rem maximum here would size the count by it and
+     leave a two-card group in one column); the card itself stops at 11.5rem on a wide row. */
+  grid-template-columns: repeat(auto-fill, minmax(8.5rem, 1fr));
+  gap: 0.9rem 1rem;
 }
 
 /* One GPU as the card it is, at a three-quarter angle: shroud (front), backplate (top edge),
@@ -1708,12 +1707,14 @@ header > .skel,
   --gold: #d4a94e;
   --heat: #ff8a2a;
   min-width: 0;
-  max-width: 16.5rem;
+  max-width: 11.5rem;
 }
 
 .gpu > a {
   display: grid;
-  gap: 0.7rem;
+  /* One column no wider than the card, so long readouts ellipsize instead of spilling. */
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0.3rem;
   color: inherit;
   text-decoration: none;
 }
@@ -1733,6 +1734,13 @@ header > .skel,
 .gpu-css .gpu-canvas,
 .gpu:not(.gpu-css) .gpu-stage {
   display: none;
+}
+
+/* Staging: the card drawn solid, then faded as a whole (fading each material instead shows
+   the fins and board through the heatsink). */
+.gpu-staging .gpu-canvas {
+  opacity: 0.4;
+  filter: grayscale(0.6);
 }
 
 .gpu-stale .gpu-canvas {
@@ -2033,9 +2041,9 @@ header > .skel,
 /* Under the card: its numbers. */
 .gpu-hud {
   display: grid;
-  gap: 0.3rem;
+  gap: 0.2rem;
   padding-left: 0.1rem;
-  font-size: 0.75rem;
+  font-size: 0.6875rem;
   line-height: 1.3;
   min-width: 0;
 }
@@ -2049,7 +2057,7 @@ header > .skel,
 }
 
 .gpu-util {
-  font-size: 1.05rem;
+  font-size: 0.875rem;
   font-weight: 750;
   font-variant-numeric: tabular-nums;
 }
@@ -2061,9 +2069,15 @@ header > .skel,
 }
 
 .gpu-mem {
+  min-width: 0;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.gpu-power {
+  flex: none;
+  white-space: nowrap;
 }
 
 /* VRAM: eight memory chips that light up, left to right, as it fills. */
@@ -2074,7 +2088,7 @@ header > .skel,
 }
 
 .gpu-chip {
-  height: 0.45rem;
+  height: 0.35rem;
   border-radius: 1.5px;
   background: linear-gradient(90deg, var(--user) calc(var(--fill) * 100%), color-mix(in srgb, var(--graphite) 22%, transparent) 0);
 }
@@ -2193,8 +2207,23 @@ header > .skel,
   gap: 1.75rem 3rem;
   align-items: start;
   min-width: 0;
-  padding-bottom: 1.75rem;
+  padding-bottom: 1rem;
   border-bottom: 1px solid var(--rule);
+}
+
+/* The meters side by side where there's room, so the numbers take a few lines. */
+.fleet-meters {
+  grid-template-columns: repeat(auto-fill, minmax(min(23rem, 100%), 1fr));
+  gap: 0.35rem 2rem;
+}
+
+.fleet-meters > div {
+  grid-template-columns: 5.5rem minmax(0, 1fr);
+  gap: 0.75rem;
+}
+
+.fleet-meters .meter {
+  width: 6rem;
 }
 
 @media (min-width: 1100px) {
@@ -2207,8 +2236,8 @@ header > .skel,
 }
 
 .readouts {
-  margin: 0 0 1.1rem;
-  padding-bottom: 1.1rem;
+  margin: 0 0 0.75rem;
+  padding-bottom: 0.75rem;
   border-bottom: 1px solid var(--rule);
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -2226,7 +2255,7 @@ header > .skel,
 }
 
 .readout-value {
-  font-size: 1.75rem;
+  font-size: 1.45rem;
   font-weight: 700;
   letter-spacing: -0.03em;
   line-height: 1.1;
@@ -2509,17 +2538,10 @@ header > .skel,
     white-space: normal;
     word-break: break-all;
   }
-  /* Fleet: two GPU boards a row, smaller readouts, and the tables as stacked rows (each value
-     under its column's name) instead of scrolling. */
-  .gpu-rack {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 1.4rem 1.1rem;
-  }
-  .gpu {
-    max-width: none;
-  }
+  /* Fleet: two GPU boards a row (small jobs share one), smaller readouts, and the tables as
+     stacked rows (each value under its column's name) instead of scrolling. */
   .gpu-group {
-    flex-basis: 100%;
+    flex-basis: calc(var(--cards) * 8.5rem);
   }
   .readouts {
     gap: 0.75rem;
