@@ -3,15 +3,11 @@ import type { ReactNode } from "react";
 import {
   ApiError,
   type BackendDetail,
-  LIVE_WATCH,
   type Temperature,
-  type Watch,
-  cancelWatch,
   disableBackend,
   enableBackend,
   getBackend,
   listBackends,
-  listWatches,
 } from "./api";
 import { Meter } from "./Meter";
 import { Readings, hostReadings } from "./Temps";
@@ -428,109 +424,12 @@ function Backend({ b, onChange }: { b: BackendDetail; onChange: () => void }) {
   );
 }
 
-const WATCH_STATE: Record<Watch["state"], string> = {
-  watching: "watching",
-  renting: "renting",
-  holding: "holding a machine",
-  done: "done",
-  expired: "expired",
-  cancelled: "cancelled",
-  failed: "failed",
-};
-
-function watchWant(w: Watch) {
-  const parts = [`${w.want.gpus} x ${w.want.gpu_type ?? "any GPU"}`];
-  if (w.want.max_usd_per_hour) parts.push(`up to $${w.want.max_usd_per_hour.toFixed(2)}/h`);
-  if (w.want.regions?.length) parts.push(`in ${w.want.regions.join(", ")}`);
-  parts.push(`on ${w.backends.join(", ")}`);
-  return parts.join(" ");
-}
-
-function lastSeen(w: Watch) {
-  const s = w.sightings[0];
-  if (!s) return "Not seen in stock yet.";
-  const where = `${s.backend}${s.region ? ` (${s.region})` : ""}`;
-  const times = `${w.seen_count} ${w.seen_count === 1 ? "time" : "times"}`;
-  const now = s.gone_at ? `gone ${ago(ms(s.gone_at))}` : "still in stock";
-  return `Seen ${times}; last ${ago(ms(s.at))}: ${s.gpu_type} x${s.gpus} at $${s.usd_per_hour.toFixed(2)}/h on ${where}, ${now}.`;
-}
-
-function WatchCard({ w, onChange }: { w: Watch; onChange: () => void }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const live = LIVE_WATCH.includes(w.state);
-  const action =
-    w.action === "notify"
-      ? "tell when in stock"
-      : w.action === "hold"
-        ? `rent and hold up to ${Math.round(w.hold_for_s / 60)} min`
-        : "rent and deploy a job";
-  const cancel = () => {
-    setBusy(true);
-    setError(null);
-    cancelWatch(w.id)
-      .then(onChange, (e: unknown) => setError(e instanceof Error ? e.message : String(e)))
-      .finally(() => setBusy(false));
-  };
-  return (
-    <li className={`watch${live ? "" : " watch-ended"}`}>
-      <div className="watch-head">
-        <span className={`watch-dot${w.in_stock && live ? " on" : ""}`} title={w.in_stock ? "in stock now" : "not in stock"} />
-        <strong>{w.title}</strong>
-        <span className={`watch-state watch-${w.state}`}>{WATCH_STATE[w.state]}</span>
-        {live && (
-          <button className="btn" disabled={busy} onClick={cancel}>
-            Cancel
-          </button>
-        )}
-      </div>
-      <p className="muted small">
-        #{w.id} · {watchWant(w)} · {action}
-        {w.action !== "notify" && w.count > 1 && ` · ${w.count - w.left} of ${w.count} rented`} · by {w.owner}
-      </p>
-      <p className="small">{lastSeen(w)}</p>
-      {w.hold && (
-        <p className="small">
-          Holding {w.hold.instance} ({w.hold.gpu_type} x{w.hold.gpus}) on {w.hold.backend} at ${w.hold.usd_per_hour.toFixed(2)}/h
-          since {clock(ms(w.hold.since))}, released at {clock(ms(w.hold.release_at))}
-          {w.hold.reserved_for ? `, kept for job ${w.hold.reserved_for}` : " unless a job takes it"}.
-        </p>
-      )}
-      {w.jobs.length > 0 && <p className="small">Jobs on its machines: {w.jobs.map((j) => `#${j}`).join(", ")}</p>}
-      {w.note && <p className="muted small">{w.note}</p>}
-      {live && <p className="muted small">Watching until {clock(ms(w.expires_at))}</p>}
-      {error && <p className="error small">{error}</p>}
-    </li>
-  );
-}
-
-/** GPU watches: the live ones, then the few that ended most recently. */
-function Watches() {
-  const { data, refresh } = usePoll(() => listWatches(true), 10_000, []);
-  if (!data?.length) return null;
-  const live = data.filter((w) => LIVE_WATCH.includes(w.state));
-  const ended = data.filter((w) => !LIVE_WATCH.includes(w.state)).slice(0, 5);
-  return (
-    <section className="backend watches">
-      <header>
-        <h2>GPU watches</h2>
-        <span className="muted">{live.length ? `${live.length} live` : "none live"}</span>
-      </header>
-      <ul className="watch-list">
-        {[...live, ...ended].map((w) => (
-          <WatchCard key={w.id} w={w} onChange={refresh} />
-        ))}
-      </ul>
-    </section>
-  );
-}
 
 export function Backends() {
-  const { data, error, refresh } = usePoll(loadBackends, 30_000, []);
+  const { data, error, refresh } = usePoll(loadBackends, 30_000, [], "backends");
   return (
     <div className="backends" aria-busy={!data}>
       {error && !data && <p className="error">{error.message}</p>}
-      <Watches />
       {!data && !error && [0, 1, 2].map((i) => <BackendSkeleton key={i} />)}
       {data?.map((x) =>
         x.detail ? (

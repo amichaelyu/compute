@@ -64,9 +64,44 @@ export function when(
   }
 }
 
-/** Polls `fn` every `every` ms while the tab is visible. */
-export function usePoll<T>(fn: () => Promise<T>, every: number, deps: unknown[]) {
-  const [data, setData] = useState<T | null>(null);
+// The last data of polls given a `keepAs` name: in memory and in this tab's sessionStorage, so a
+// page shows what it last showed at once (when switching views or reloading) while it refreshes.
+const kept = new Map<string, unknown>();
+const KEPT_PREFIX = "compute.kept.";
+
+function keptValue<T>(key: string): T | null {
+  if (kept.has(key)) return kept.get(key) as T;
+  try {
+    const raw = sessionStorage.getItem(KEPT_PREFIX + key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch {
+    return null;
+  }
+}
+
+function keep(key: string, value: unknown) {
+  kept.set(key, value);
+  try {
+    sessionStorage.setItem(KEPT_PREFIX + key, JSON.stringify(value));
+  } catch {
+    // full or unavailable: the in-memory copy still serves view switches
+  }
+}
+
+/** Drops every kept poll result (on signing out). */
+export function forgetKept() {
+  kept.clear();
+  try {
+    for (const k of Object.keys(sessionStorage)) if (k.startsWith(KEPT_PREFIX)) sessionStorage.removeItem(k);
+  } catch {
+    // unavailable: nothing kept there
+  }
+}
+
+/** Polls `fn` every `every` ms while the tab is visible. With `keepAs`, starts from the data
+ * last fetched under that name. */
+export function usePoll<T>(fn: () => Promise<T>, every: number, deps: unknown[], keepAs?: string) {
+  const [data, setData] = useState<T | null>(() => (keepAs ? keptValue<T>(keepAs) : null));
   const [error, setError] = useState<Error | null>(null);
   const [tick, setTick] = useState(0);
   const fnRef = useRef(fn);
@@ -78,6 +113,7 @@ export function usePoll<T>(fn: () => Promise<T>, every: number, deps: unknown[])
       if (!document.hidden) {
         try {
           const d = await fnRef.current();
+          if (keepAs) keep(keepAs, d);
           if (alive) {
             setData(d);
             setError(null);
@@ -116,12 +152,13 @@ export function useNow(every = 30_000) {
   return now;
 }
 
-export type Route = { view: "jobs" | "backends" | "users" | "fleet"; job: number | null };
+export type Route = { view: "jobs" | "backends" | "users" | "fleet" | "watches"; job: number | null };
 
 function parseHash(h: string): Route {
   const parts = h.replace(/^#\/?/, "").split("/").filter(Boolean);
   if (parts[0] === "backends") return { view: "backends", job: null };
   if (parts[0] === "users") return { view: "users", job: null };
+  if (parts[0] === "watches") return { view: "watches", job: null };
   // The fleet keeps its place behind a job's panel: #/fleet/jobs/<id>.
   if (parts[0] === "fleet") return { view: "fleet", job: parts[1] === "jobs" && /^\d+$/.test(parts[2] ?? "") ? Number(parts[2]) : null };
   if (parts[0] === "jobs" && parts[1] && /^\d+$/.test(parts[1])) return { view: "jobs", job: Number(parts[1]) };

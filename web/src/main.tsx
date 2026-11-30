@@ -9,7 +9,8 @@ import { JobPanel } from "./JobPanel";
 import { Lanes } from "./Lanes";
 import { SignIn } from "./SignIn";
 import { Users } from "./Users";
-import { useNow, usePoll, useRoute } from "./util";
+import { Watches } from "./Watches";
+import { forgetKept, useNow, usePoll, useRoute } from "./util";
 
 /** Reloads the page when the daemon serves a newer dashboard build, so an open tab never runs
  * old code against a new API. */
@@ -77,6 +78,9 @@ function App() {
           <a href="#/backends" aria-current={route.view === "backends" ? "page" : undefined}>
             Backends
           </a>
+          <a href="#/watches" aria-current={route.view === "watches" ? "page" : undefined}>
+            Watches
+          </a>
           {me.data?.scope === "dashboard" && (
             <a href="#/users" aria-current={route.view === "users" ? "page" : undefined}>
               Users
@@ -89,6 +93,7 @@ function App() {
               className="link"
               onClick={() => {
                 token.clear();
+                forgetKept();
                 me.refresh();
               }}
             >
@@ -103,6 +108,8 @@ function App() {
           <Fleet />
         ) : route.view === "backends" ? (
           <Backends />
+        ) : route.view === "watches" ? (
+          <Watches />
         ) : route.view === "users" ? (
           <Users />
         ) : (

@@ -72,6 +72,8 @@ pub struct Scheduler {
     pub(crate) watch_tasks: Mutex<HashSet<i64>>,
     /// Holds handed back to their backend since the daemon started.
     pub(crate) watch_restored: Mutex<HashSet<i64>>,
+    /// Backends whose availability is being refreshed in the background.
+    availability_refreshing: Mutex<HashSet<String>>,
 }
 
 /// A paid job placed but not launched yet: what it holds of the budgets until its cost row opens.
@@ -166,6 +168,7 @@ impl Scheduler {
             reserved: Mutex::new(HashMap::new()),
             watch_tasks: Mutex::new(HashSet::new()),
             watch_restored: Mutex::new(HashSet::new()),
+            availability_refreshing: Mutex::new(HashSet::new()),
         })
     }
 
@@ -1649,14 +1652,32 @@ impl Scheduler {
         .map(|_| ())
     }
 
-    /// Live availability for a backend, refreshed at most once a minute.
-    pub async fn availability(&self, name: &str) -> Option<serde_json::Value> {
+    /// Availability for a backend, refreshed at most once a minute. Once there is a reading it is
+    /// answered at once and an older one is refreshed in the background (asking a cloud for its
+    /// stock or a cluster over ssh takes a second or more); only the first reading is waited for.
+    pub async fn availability(self: &Arc<Self>, name: &str) -> Option<serde_json::Value> {
         let rt = self.runtime(name);
-        if let (Some(a), Some(at)) = (&rt.availability, rt.availability_at)
-            && (Utc::now() - at).num_seconds() < 60
-        {
-            return Some(a.clone());
+        let fresh = rt.availability_at.is_some_and(|at| (Utc::now() - at).num_seconds() < 60);
+        if fresh || (rt.availability.is_some() && !rt.reachable) {
+            return rt.availability;
         }
+        if rt.availability.is_some() {
+            let first = self.availability_refreshing.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string());
+            if first {
+                let (me, name) = (self.clone(), name.to_string());
+                tokio::spawn(async move {
+                    me.read_availability(&name).await;
+                    me.availability_refreshing.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+                });
+            }
+            return rt.availability;
+        }
+        self.read_availability(name).await
+    }
+
+    /// Asks the backend for its availability now and keeps it; the last reading if that fails.
+    async fn read_availability(&self, name: &str) -> Option<serde_json::Value> {
+        let rt = self.runtime(name);
         let b = self.backend(name)?;
         if !rt.reachable || b.root().is_none() {
             return rt.availability;

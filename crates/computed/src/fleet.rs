@@ -5,7 +5,9 @@
 //!
 //! Samples are read from the backends (over ssh for most), all jobs at once with a short timeout
 //! each, and the result is kept for a few seconds so many open dashboards don't each go to every
-//! backend. A job whose read fails keeps its last sample, marked stale.
+//! backend. Past that, the last result is still answered at once (for a few minutes) while a new
+//! one is read in the background, so opening the page never waits on the backends unless nothing
+//! has been read lately. A job whose read fails keeps its last sample, marked stale.
 
 use crate::api::{AppState, Session};
 use crate::error::ApiResult;
@@ -25,6 +27,8 @@ use tokio::sync::Mutex;
 const FETCH_TIMEOUT: Duration = Duration::from_secs(4);
 /// How long a computed fleet is served again before the backends are asked anew.
 const CACHE_FOR: Duration = Duration::from_secs(5);
+/// How long an older fleet is still answered at once while a new one is read in the background.
+const SERVE_OLD_FOR: Duration = Duration::from_secs(600);
 /// How long a job's last sample stands in when reading a new one fails.
 const STALE_FOR: Duration = Duration::from_secs(180);
 
@@ -257,14 +261,50 @@ fn cache() -> &'static Mutex<Cache> {
     CACHE.get_or_init(Default::default)
 }
 
-/// Every running and staging job with its latest sample and cost; at most `CACHE_FOR` old.
-/// Callers wait on one computation instead of each starting their own.
-async fn snapshot(s: &AppState) -> ApiResult<(DateTime<Utc>, Arc<Vec<(String, FleetJob)>>)> {
-    let mut c = cache().lock().await;
-    if let (Some(at), Some(gen_at)) = (c.at, c.generated_at)
-        && at.elapsed() < CACHE_FOR
-    {
-        return Ok((gen_at, c.jobs.clone()));
+/// Held while the backends are read, so only one read runs at a time (the cache itself stays
+/// free for answering meanwhile).
+fn reading() -> &'static Mutex<()> {
+    static READING: OnceLock<Mutex<()>> = OnceLock::new();
+    READING.get_or_init(Default::default)
+}
+
+type Snapshot = (DateTime<Utc>, Arc<Vec<(String, FleetJob)>>);
+
+/// The cached fleet if it is younger than `max`.
+async fn cached(max: Duration) -> Option<Snapshot> {
+    let c = cache().lock().await;
+    match (c.at, c.generated_at) {
+        (Some(at), Some(gen_at)) if at.elapsed() < max => Some((gen_at, c.jobs.clone())),
+        _ => None,
+    }
+}
+
+/// Every running and staging job with its latest sample and cost: at most `CACHE_FOR` old, or
+/// up to `SERVE_OLD_FOR` old while a new one is read in the background.
+async fn snapshot(s: &AppState) -> ApiResult<Snapshot> {
+    if let Some(fresh) = cached(CACHE_FOR).await {
+        return Ok(fresh);
+    }
+    if let Some(old) = cached(SERVE_OLD_FOR).await {
+        if reading().try_lock().is_ok() {
+            let s = s.clone();
+            tokio::spawn(async move {
+                if let Err(e) = read(&s).await {
+                    tracing::warn!("fleet: reading the backends failed: {}", e.message);
+                }
+            });
+        }
+        return Ok(old);
+    }
+    read(s).await
+}
+
+/// Reads every job's sample from its backend and caches the result. Callers that arrive while a
+/// read runs wait for it instead of starting their own.
+async fn read(s: &AppState) -> ApiResult<Snapshot> {
+    let _reading = reading().lock().await;
+    if let Some(fresh) = cached(CACHE_FOR).await {
+        return Ok(fresh);
     }
     let jobs = s.sched.store.jobs_in_states(&[JobState::Running, JobState::Staging])?;
     let now = Utc::now();
@@ -296,6 +336,7 @@ async fn snapshot(s: &AppState) -> ApiResult<(DateTime<Utc>, Arc<Vec<(String, Fl
     });
     let reads: HashMap<i64, Result<Option<Sample>, String>> = join_all(reads).await.into_iter().collect();
 
+    let mut c = cache().lock().await;
     let live: HashSet<i64> = jobs.iter().map(|j| j.id).collect();
     c.last.retain(|id, (at, _)| live.contains(id) && at.elapsed() < STALE_FOR);
     let mut names: HashMap<String, String> = HashMap::new();

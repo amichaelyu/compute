@@ -433,21 +433,71 @@ function PerUser({ rows, hues, pick }: { rows: FleetData["by_user"]; hues: Map<s
 
 // ---------------------------------------------------------------- view
 
+/** The page's shape while the first reading loads: the readouts, the meters, then a few jobs'
+ * GPU cards, each as a card-shaped block with its readout lines. */
+function FleetSkeleton() {
+  const groups = [3, 1, 1, 2, 1];
+  return (
+    <div className="fleet" aria-busy="true" aria-label="Loading the fleet">
+      <div className="fleet-bar">
+        <span className="skel skel-word" />
+      </div>
+      <div className="fleet-cols">
+        <div className="fleet-numbers">
+          <section className="fleet-totals">
+            <div className="readouts">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="readout">
+                  <span className="skel skel-word" />
+                  <span className="skel fleet-skel-value" />
+                </div>
+              ))}
+            </div>
+            <div className="facts fleet-meters">
+              {[0, 1, 2, 3, 4, 5].map((i) => (
+                <div key={i}>
+                  <span className="skel skel-word" />
+                  <span className="skel skel-phrase" />
+                </div>
+              ))}
+            </div>
+          </section>
+        </div>
+        <div className="fleet-gpus">
+          {groups.map((n, g) => (
+            <section key={g} className="gpu-group fleet-skel-group" style={{ "--cards": n } as CSSProperties}>
+              <header>
+                <span className="skel skel-phrase" />
+                <span className="skel skel-word" />
+              </header>
+              <ul className="gpu-rack">
+                {Array.from({ length: n }, (_, i) => (
+                  <li key={i} className="gpu">
+                    <span className="skel fleet-skel-card" />
+                    <span className="skel skel-line" />
+                    <span className="skel skel-line" />
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
 /** Everything running now: the numbers on top, then each GPU drawn, for the whole fleet or one
  * user. */
 export function Fleet() {
-  const { data, error } = usePoll(getFleet, 5000, []);
+  const { data, error } = usePoll(getFleet, 5000, [], "fleet");
   const [user, setUser] = useState<string | null>(null);
   const hues = useMemo(() => userHues((data?.jobs ?? []).map((j) => j.user)), [data]);
 
   if (!data) {
     if (error)
       return <p className="error">{error instanceof ApiError && error.status === 404 ? "This daemon doesn't serve the fleet view yet; update it." : error.message}</p>;
-    return (
-      <div className="fleet" aria-busy="true">
-        <span className="skel skel-phrase" />
-      </div>
-    );
+    return <FleetSkeleton />;
   }
 
   const users = data.by_user.map((u) => u.name);

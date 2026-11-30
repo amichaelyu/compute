@@ -1106,7 +1106,39 @@ header > .skel,
   color: var(--graphite);
 }
 
-/* GPU watches, above the backends. */
+/* The fleet while its first reading loads. */
+.fleet-skel-value {
+  width: min(7rem, 100%);
+  height: 1.6rem;
+  margin-top: 0.3rem;
+}
+
+.fleet .skel-phrase {
+  max-width: 100%;
+}
+
+.fleet-skel-group > header {
+  grid-template-columns: minmax(0, 1fr);
+  border-left-color: var(--rule);
+}
+
+.fleet-skel-group > header .skel {
+  margin: 0.1rem 0;
+}
+
+.fleet-skel-card {
+  aspect-ratio: 2.15;
+  height: auto;
+  margin-bottom: 0.3rem;
+  border-radius: 6px;
+}
+
+.fleet-skel-group .skel-line {
+  height: 0.6rem;
+  margin-bottom: 0.15rem;
+}
+
+/* GPU watches (their own page). */
 .watch-list {
   list-style: none;
   padding: 0;
