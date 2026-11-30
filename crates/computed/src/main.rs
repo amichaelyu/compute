@@ -7,6 +7,7 @@ mod backend;
 mod config;
 mod datasets;
 mod error;
+mod fleet;
 mod images;
 mod model;
 mod policy;
@@ -17,6 +18,7 @@ mod store;
 mod transport;
 mod ui;
 mod users;
+mod watches;
 
 use anyhow::{Context, Result};
 use backend::Backend;

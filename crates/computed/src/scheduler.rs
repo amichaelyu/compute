@@ -59,7 +59,7 @@ pub struct Scheduler {
     pub registry: RegistryConfig,
     pub budget: BudgetConfig,
     pub tz: Tz,
-    notify: Notify,
+    notify: Arc<Notify>,
     version: watch::Sender<u64>,
     runtime: Mutex<HashMap<String, BackendRuntime>>,
     in_flight: Mutex<HashSet<i64>>,
@@ -68,6 +68,10 @@ pub struct Scheduler {
     logged_in: Mutex<HashSet<String>>,
     /// Paid jobs placed but not launched yet (launch records the real cost row).
     reserved: Mutex<HashMap<i64, PaidHold>>,
+    /// GPU watches with a rental or release running.
+    pub(crate) watch_tasks: Mutex<HashSet<i64>>,
+    /// Holds handed back to their backend since the daemon started.
+    pub(crate) watch_restored: Mutex<HashSet<i64>>,
 }
 
 /// A paid job placed but not launched yet: what it holds of the budgets until its cost row opens.
@@ -139,6 +143,10 @@ impl Scheduler {
         cfg: SchedulerConfig,
     ) -> Arc<Scheduler> {
         let (version, _) = watch::channel(0);
+        let notify = Arc::new(Notify::new());
+        for b in &backends {
+            b.set_kick(notify.clone());
+        }
         Arc::new(Scheduler {
             store,
             backends,
@@ -148,7 +156,7 @@ impl Scheduler {
             registry: cfg.registry,
             budget: cfg.budget,
             tz: cfg.tz,
-            notify: Notify::new(),
+            notify,
             version,
             runtime: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashSet::new()),
@@ -156,6 +164,8 @@ impl Scheduler {
             builds: Mutex::new(HashSet::new()),
             logged_in: Mutex::new(HashSet::new()),
             reserved: Mutex::new(HashMap::new()),
+            watch_tasks: Mutex::new(HashSet::new()),
+            watch_restored: Mutex::new(HashSet::new()),
         })
     }
 
@@ -322,6 +332,7 @@ impl Scheduler {
             }
             if last_gc.elapsed() > Duration::from_secs(86_400) {
                 last_gc = Instant::now();
+                self.touch_watch_snapshots();
                 match self.snapshots.gc() {
                     Ok(n) if n > 0 => tracing::info!("removed {n} stale snapshots"),
                     Ok(_) => {}
@@ -344,6 +355,9 @@ impl Scheduler {
         self.resolve_deps().await?;
         self.poll_all().await?;
         self.resume_staging();
+        if let Err(e) = self.tick_watches().await {
+            tracing::warn!("gpu watches: {e:#}");
+        }
         self.place_queued().await
     }
 
@@ -1154,6 +1168,9 @@ impl Scheduler {
                 match self.quote_around(b, job, self.allocs(&name)?, held).await {
                     Quote::Ok { start, source, mut reason, shape, cost } => {
                         let rate = shape.usd_per_hour.unwrap_or(0.0);
+                        // A machine a GPU watch holds is already in `in_use`.
+                        let held = shape.offer.as_ref().and_then(|o| o["held_usd_per_hour"].as_f64()).unwrap_or(0.0);
+                        let in_use = (in_use - held).max(0.0);
                         if b.is_paid() && rate > limit {
                             Quote::no(format!("${rate:.2}/h is over the hourly limit of ${limit:.2}/h"), false)
                         } else if b.is_paid() && in_use + rate > limit {

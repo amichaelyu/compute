@@ -15,7 +15,7 @@
 
 use super::{Alloc, Backend, NoCapacity, PollResult, Probe, Quote, Remote, Shape, StageFiles, parse_status, tar_dir_script};
 use crate::config::{BackendConfig, BackendKind, CloudConfig, Paths};
-use crate::model::{Job, JobState};
+use crate::model::{ContainerSpec, Job, JobSpec, JobState, Resources, StockHit, StockWant, Watch};
 use crate::store::{JobUpdate, Store};
 use crate::transport::{LocalShell, Reader, Shell, Ssh, shell_quote};
 use anyhow::{Context, Result, bail};
@@ -30,6 +30,11 @@ use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const OFFERS_TTL: Duration = Duration::from_secs(120);
+/// A need nobody asked about for this long (its job was placed or cancelled, its watch ended)
+/// stops being polled.
+const WATCH_FORGET: Duration = Duration::from_secs(20);
+/// Shortest pause between two rounds of the capacity watcher (the gate paces the calls).
+const WATCH_MIN_PAUSE: Duration = Duration::from_millis(250);
 /// How long an offer that refused a launch for lack of capacity counts as unavailable, whatever
 /// the provider's listing says (Lambda's capacity list lags behind its launches).
 const FULL_TTL: Duration = Duration::from_secs(600);
@@ -128,6 +133,51 @@ pub struct Instance {
 
 fn one() -> u32 {
     1
+}
+
+/// A run started on an instance outside compute, which a job now follows (`handle.adopted`):
+/// compute tails its log, counts its cost, and when `running_while` stops succeeding copies the
+/// outputs off and (if `terminate`) tears the instance down, as for its own jobs.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Adopted {
+    /// The run's log file on the instance (absolute).
+    #[serde(default)]
+    pub log: Option<String>,
+    /// Its outputs directory (absolute), copied to the coordinator when it ends.
+    #[serde(default)]
+    pub outputs: Option<String>,
+    /// A shell command on the instance that succeeds while the run goes on (`pgrep -f train.py`).
+    pub running_while: String,
+    /// A file the run writes its exit code to, if it does.
+    #[serde(default)]
+    pub exit_code_file: Option<String>,
+    /// Tear the instance down when the run ends.
+    pub terminate: bool,
+}
+
+fn adopted_of(job: &Job) -> Option<Adopted> {
+    serde_json::from_value(job.handle.as_ref()?.get("adopted")?.clone()).ok()
+}
+
+/// A machine rented for a GPU watch, idle until a job of the same key takes it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Held {
+    pub watch: i64,
+    pub backend: String,
+    /// Its cost record (negative: not a job's).
+    pub cost_id: i64,
+    pub instance: Instance,
+    /// The key that may use it (the watch's).
+    pub key: String,
+    /// The image it was created with (RunPod runs it as the machine).
+    pub image: Option<String>,
+    pub usd_per_hour: f64,
+    pub since: DateTime<Utc>,
+    /// Released if no job has taken it by then.
+    pub release_at: DateTime<Utc>,
+    /// Kept for this job only (a deploy watch's; 0 until the watch has submitted it).
+    #[serde(default)]
+    pub reserved_for: Option<i64>,
 }
 
 /// What a job needs from an offer. GPU and node counts select the offers; CPUs, memory and
@@ -230,6 +280,15 @@ pub trait Provider: Send + Sync {
     fn pins_regions(&self) -> bool {
         false
     }
+    /// The gate pacing this provider's API calls (None: not rate limited here).
+    fn gate(&self) -> Option<&Gate> {
+        None
+    }
+    /// Whether the provider publishes what is in stock (Modal doesn't: it allocates on create),
+    /// so that waiting jobs and watches can poll for it.
+    fn lists_stock(&self) -> bool {
+        true
+    }
     /// The regions the backend is limited to in hosts.toml (empty: any).
     fn configured_regions(&self) -> &[String] {
         &[]
@@ -248,6 +307,10 @@ pub trait Provider: Send + Sync {
         Ok(())
     }
     async fn create(&self, req: &CreateReq<'_>) -> Result<Instance>;
+    /// An instance launched outside compute, by its provider id (nodes not filled in yet).
+    async fn describe(&self, _provider_id: &str) -> Result<Instance> {
+        bail!("this provider can't adopt instances")
+    }
     /// Waits until every node is reachable and fills in their addresses.
     async fn wait_ready(&self, inst: &mut Instance, deadline: Instant) -> Result<()>;
     /// False once the provider reports the instance gone or failed.
@@ -298,6 +361,15 @@ pub struct CloudBackend {
     full: Mutex<HashMap<(String, Option<String>), Instant>>,
     /// What each staging job is doing now, for the dashboard.
     steps: std::sync::Mutex<HashMap<i64, String>>,
+    /// Needs the capacity watcher polls (queued jobs short of capacity, GPU watches), with when
+    /// each was last asked for.
+    watched: std::sync::Mutex<HashMap<Need, Instant>>,
+    /// Wakes the scheduler when stock turns up.
+    kick: std::sync::OnceLock<Arc<tokio::sync::Notify>>,
+    /// Capacity polls so far and when the last one finished, for the dashboard.
+    polls: std::sync::Mutex<(u64, Option<DateTime<Utc>>)>,
+    /// Machines held for GPU watches, by watch id.
+    holds: Mutex<HashMap<i64, Held>>,
 }
 
 /// What the outputs directory records about how a job ended (survives a daemon restart
@@ -357,6 +429,10 @@ impl CloudBackend {
             boot_secs: RwLock::new(None),
             full: Mutex::new(HashMap::new()),
             steps: std::sync::Mutex::new(HashMap::new()),
+            watched: std::sync::Mutex::new(HashMap::new()),
+            kick: std::sync::OnceLock::new(),
+            polls: std::sync::Mutex::new((0, None)),
+            holds: Mutex::new(HashMap::new()),
         })
     }
 
@@ -369,11 +445,16 @@ impl CloudBackend {
         };
     }
 
-    /// Returns once `job_id` is no longer staging (cancelled), checking every few seconds.
+    /// Returns once `job_id` is no longer staging (cancelled), checking every few seconds. For a
+    /// watch's hold (a negative id), once the watch is no longer renting.
     async fn cancelled(&self, job_id: i64) {
         loop {
             tokio::time::sleep(Duration::from_secs(5)).await;
-            if self.store.get_job(job_id).ok().flatten().is_none_or(|j| j.state != JobState::Staging) {
+            if job_id < 0 {
+                if self.store.watch(Watch::of_cost_id(job_id)).ok().flatten().is_none_or(|w| w.state != "renting") {
+                    return;
+                }
+            } else if self.store.get_job(job_id).ok().flatten().is_none_or(|j| j.state != JobState::Staging) {
                 return;
             }
         }
@@ -403,19 +484,38 @@ impl CloudBackend {
         self.outputs_dir.join(id.to_string())
     }
 
+    /// Reads the provider's offers for `need` now and caches them. Offers that came into stock
+    /// since the last read lose any "refused a launch" mark (fresh evidence beats the mark), and
+    /// wake the scheduler. Returns the offers and whether any came into stock.
+    async fn fetch_offers(&self, need: &Need) -> Result<(Vec<Offer>, bool)> {
+        let mut o = self.provider.offers(need).await?;
+        if !self.ccfg.gpu_types.is_empty() {
+            o.retain(|x| self.ccfg.gpu_types.iter().any(|t| contains_ci(&x.gpu_type, t) || contains_ci(&x.id, t)));
+        }
+        o.sort_by(|a, b| a.usd_per_hour.total_cmp(&b.usd_per_hour));
+        let before: HashSet<(String, Option<String>)> = self
+            .offers
+            .lock()
+            .await
+            .insert(need.clone(), (Instant::now(), o.clone()))
+            .map(|(_, prev)| prev.into_iter().filter(|x| x.available).map(|x| (x.id, x.region)).collect())
+            .unwrap_or_default();
+        let fresh: Vec<(String, Option<String>)> =
+            o.iter().filter(|x| x.available).map(|x| (x.id.clone(), x.region.clone())).filter(|k| !before.contains(k)).collect();
+        if !fresh.is_empty() {
+            let mut full = self.full.lock().await;
+            for k in &fresh {
+                full.remove(k);
+            }
+        }
+        Ok((o, !fresh.is_empty()))
+    }
+
     async fn cached_offers(&self, need: &Need) -> Result<Vec<Offer>> {
         let cached = self.offers.lock().await.get(need).filter(|(at, _)| at.elapsed() < OFFERS_TTL).map(|(_, o)| o.clone());
         let mut o = match cached {
             Some(o) => o,
-            None => {
-                let mut o = self.provider.offers(need).await?;
-                if !self.ccfg.gpu_types.is_empty() {
-                    o.retain(|x| self.ccfg.gpu_types.iter().any(|t| contains_ci(&x.gpu_type, t) || contains_ci(&x.id, t)));
-                }
-                o.sort_by(|a, b| a.usd_per_hour.total_cmp(&b.usd_per_hour));
-                self.offers.lock().await.insert(need.clone(), (Instant::now(), o.clone()));
-                o
-            }
+            None => self.fetch_offers(need).await?.0,
         };
         let mut full = self.full.lock().await;
         full.retain(|_, at| at.elapsed() < FULL_TTL);
@@ -425,6 +525,243 @@ impl CloudBackend {
             }
         }
         Ok(o)
+    }
+
+    /// Asks the capacity watcher to keep polling `need` (repeat within WATCH_FORGET to keep it).
+    fn want(&self, need: &Need) {
+        if self.provider.lists_stock() {
+            self.watched.lock().unwrap_or_else(|e| e.into_inner()).insert(need.clone(), Instant::now());
+        }
+    }
+
+    /// How often the capacity watcher polls now, e.g. "1.1s".
+    async fn poll_every(&self) -> String {
+        let gap = match self.provider.gate() {
+            Some(g) => g.gap().await,
+            None => 0.0,
+        };
+        let pause = (self.ccfg.poll_ms.unwrap_or(0) as f64 / 1000.0).max(WATCH_MIN_PAUSE.as_secs_f64());
+        format!("{:.1}s", gap.max(pause))
+    }
+
+    /// The capacity watcher: while any job or watch waits for stock here, re-reads its offers as
+    /// often as the provider's rate limits allow (`poll_ms` in hosts.toml sets a slower pace),
+    /// and wakes the scheduler the moment something comes into stock, so it is rented at once.
+    async fn watch_stock(self: Arc<Self>) {
+        let pause = Duration::from_millis(self.ccfg.poll_ms.unwrap_or(0)).max(WATCH_MIN_PAUSE);
+        let mut failing = 0u32;
+        loop {
+            let needs: Vec<Need> = {
+                let mut w = self.watched.lock().unwrap_or_else(|e| e.into_inner());
+                w.retain(|_, at| at.elapsed() < WATCH_FORGET);
+                w.keys().cloned().collect()
+            };
+            if needs.is_empty() {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            let mut fresh = false;
+            let mut err = None;
+            for need in &needs {
+                match self.fetch_offers(need).await {
+                    Ok((_, f)) => fresh |= f,
+                    Err(e) => err = Some(e),
+                }
+            }
+            {
+                let mut p = self.polls.lock().unwrap_or_else(|e| e.into_inner());
+                p.0 += 1;
+                p.1 = Some(Utc::now());
+            }
+            if fresh {
+                tracing::info!("{}: GPUs came into stock; placing waiting jobs", self.cfg.name);
+                if let Some(k) = self.kick.get() {
+                    k.notify_one();
+                }
+            }
+            match err {
+                Some(e) => {
+                    failing += 1;
+                    if failing == 1 || failing.is_multiple_of(100) {
+                        tracing::warn!("{}: capacity poll failed ({failing} in a row): {e:#}", self.cfg.name);
+                    }
+                    tokio::time::sleep(Duration::from_secs(u64::from(failing.min(6)) * 5)).await;
+                }
+                None => {
+                    failing = 0;
+                    tokio::time::sleep(pause).await;
+                }
+            }
+        }
+    }
+
+    fn need_of_want(want: &StockWant) -> Need {
+        Need {
+            gpus: want.gpus.max(1),
+            nodes: 1,
+            cpus: want.cpus,
+            mem_gb: want.mem_gb,
+            min_cuda: want.image.as_deref().and_then(min_cuda_of),
+            regions: want.regions.clone(),
+        }
+    }
+
+    /// Whether a held machine may run `job`: the same key, not kept for another job, the
+    /// machine fits, and (where the image is the machine) the same image.
+    fn hold_fits(&self, h: &Held, job: &Job) -> bool {
+        let r = &job.resources;
+        job.id > 0
+            && r.nodes <= 1
+            && h.key == job.key_fingerprint
+            && h.reserved_for.is_none_or(|j| j == job.id)
+            && offer_fits(&h.instance.offer, job)
+            && (r.regions.is_empty() || h.instance.offer.region.as_ref().is_some_and(|reg| r.regions.iter().any(|x| x.eq_ignore_ascii_case(reg))))
+            && (self.provider.runtime() != "native" || self.image_for(job) == h.image)
+    }
+
+    /// A held machine `job` could take now: (watch id, its offer).
+    async fn held_for(&self, job: &Job) -> Option<(i64, Offer)> {
+        let holds = self.holds.lock().await;
+        let mut fits: Vec<&Held> = holds.values().filter(|h| self.hold_fits(h, job)).collect();
+        // A machine kept for this very job first, then the cheapest.
+        fits.sort_by(|a, b| b.reserved_for.is_some().cmp(&a.reserved_for.is_some()).then(a.usd_per_hour.total_cmp(&b.usd_per_hour)));
+        fits.first().map(|h| (h.watch, h.instance.offer.clone()))
+    }
+
+    /// Hands a held machine to `job` (staging it): its cost moves from the watch to the job.
+    async fn claim_hold(&self, job: &Job) -> Option<Instance> {
+        let h = {
+            let mut holds = self.holds.lock().await;
+            let mut ids: Vec<(bool, f64, i64)> =
+                holds.values().filter(|h| self.hold_fits(h, job)).map(|h| (h.reserved_for.is_none(), h.usd_per_hour, h.watch)).collect();
+            ids.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+            holds.remove(&ids.first()?.2)?
+        };
+        let now = Utc::now();
+        if !self.provider.alive(&h.instance).await.unwrap_or(true) {
+            tracing::warn!("{}: held {} (watch {}) is gone", self.cfg.name, h.instance.name, h.watch);
+            let _ = self.store.cost_end(h.cost_id, now);
+            let _ = self.store.update_watch(h.watch, |w| {
+                w.hold = None;
+                w.renting_on = None;
+                if w.live() {
+                    w.state = "watching".into();
+                }
+                w.note = Some(format!("the held machine {} was gone when job {} came to take it", h.instance.name, job.id));
+            });
+            return None;
+        }
+        let _ = self.store.cost_end(h.cost_id, now);
+        let mut inst = h.instance.clone();
+        inst.job_id = job.id;
+        let timeout_s = job.resources.time_s + COLLECT_ALLOWANCE_S + STAGING_ALLOWANCE_S;
+        inst.deadline = now + chrono::Duration::seconds(timeout_s as i64);
+        // Staging may outlast what was left of the hold's own idle timer (RunPod).
+        for node in &inst.nodes {
+            if let Ok(shell) = self.provider.shell(node) {
+                let _ = self.provider.extend_deadline(shell.as_ref(), timeout_s).await;
+            }
+        }
+        let _ = tokio::fs::remove_dir_all(self.job_dir_local(job.id)).await;
+        self.instances.lock().await.insert(job.id, inst.clone());
+        if let Err(e) = self.store.cost_start(job.id, &self.cfg.name, self.rate(&inst.offer, job), now) {
+            tracing::warn!("recording the cost of {}: {e:#}", inst.name);
+        }
+        let _ = self.store.update_job_if(
+            job.id,
+            &[JobState::Staging],
+            JobUpdate { handle: Some(Some(json!({"instance": inst, "staging": true, "from_watch": h.watch}))), ..Default::default() },
+        );
+        let _ = self.store.update_watch(h.watch, |w| {
+            w.hold = None;
+            w.renting_on = None;
+            w.jobs.push(job.id);
+            w.left = w.left.saturating_sub(1);
+            if w.live() {
+                if w.left > 0 && w.expires_at > now {
+                    w.state = "watching".into();
+                } else {
+                    w.state = "done".into();
+                    w.ended_at = Some(now);
+                }
+            }
+        });
+        tracing::info!("{}: job {} took {} held by watch {}", self.cfg.name, job.id, inst.name, h.watch);
+        Some(inst)
+    }
+
+    /// The quote for `job` on `o`, `boot` seconds from now (`cheapest`: the lowest hourly price
+    /// of the fitting offers, for the over-budget message; `held`: the watch holding `o`).
+    async fn price(&self, job: &Job, o: &Offer, boot: f64, cheapest: f64, held: Option<i64>) -> Quote {
+        let b = self;
+        let r = &job.resources;
+        let Some(max) = job.spec.max_cost_usd else {
+            return Quote::no("paid backend; set max_cost_usd to allow it", true);
+        };
+        // Providers that bill CPU and memory separately (Modal) list those rates in hosts.toml.
+        let extras = b.ccfg.cpu_rate * f64::from(r.cpus) + b.ccfg.mem_gb_rate * (r.mem_mb as f64 / 1024.0);
+        let per_hour = (o.usd_per_hour + extras) * f64::from(r.nodes);
+        // No time limit given: the job may run for as long as max_cost_usd pays for, boot included.
+        let limit = r.no_time_limit.then(|| (max / per_hour * 3600.0 - boot).floor().max(0.0) as u64);
+        if let Some(t) = limit
+            && t < MIN_OPEN_LIMIT_S
+        {
+            return Quote::no(
+                format!("max_cost_usd {max} buys only {} min at ${per_hour:.2}/h, boot included; raise it", t / 60),
+                true,
+            );
+        }
+        let hours = (limit.unwrap_or(r.time_s) as f64 + boot) / 3600.0;
+        let cost = ((per_hour * hours * 100.0).ceil() / 100.0).min(if limit.is_some() { max } else { f64::INFINITY });
+        if cost > max {
+            let cheapest = cheapest * f64::from(r.nodes) * hours;
+            return Quote::no(
+                format!("cheapest offer is ~${:.2} for the full time limit, over max_cost_usd {max}", cheapest.min(cost)),
+                true,
+            );
+        }
+        if job.id > 0 {
+            b.quoted.lock().await.insert(job.id, o.clone());
+        }
+        let shape = Shape {
+            cpus: o.cpus.max(r.cpus),
+            mem_mb: (u64::from(o.mem_gb) * 1024).max(r.mem_mb),
+            gpus: r.gpus,
+            nodes: r.nodes,
+            // A held machine already counts against the hourly limit: say so, so taking it
+            // isn't counted twice.
+            offer: serde_json::to_value(o).ok().map(|mut v| {
+                if held.is_some() {
+                    v["held_usd_per_hour"] = o.usd_per_hour.into();
+                }
+                v
+            }),
+            usd_per_hour: Some(per_hour),
+            time_s: limit,
+            ..Default::default()
+        };
+        let nodes = if r.nodes > 1 { format!("{} nodes x ", r.nodes) } else { String::new() };
+        Quote::Ok {
+            start: Utc::now() + chrono::Duration::seconds(boot as i64),
+            source: "provider".into(),
+            reason: {
+                let what = if o.gpus == 0 {
+                    format!("{} ({} vCPU, {} GB) at ${:.2}/h on {}", o.gpu_type, o.cpus, o.mem_gb, per_hour, b.cfg.name)
+                } else {
+                    format!("{nodes}{} x{} at ${:.2}/h on {}", o.gpu_type, o.gpus, per_hour, b.cfg.name)
+                };
+                let what = match held {
+                    Some(w) => format!("{what}, a machine GPU watch {w} holds (no boot)"),
+                    None => what,
+                };
+                match limit {
+                    Some(t) => format!("{what}; no time limit given, so up to {} (what max_cost_usd buys)", hm(t)),
+                    None => what,
+                }
+            },
+            shape,
+            cost: Some(cost),
+        }
     }
 
     fn image_for(&self, job: &Job) -> Option<String> {
@@ -508,6 +845,9 @@ impl CloudBackend {
     }
 
     async fn create_instance(&self, job: &Job) -> Result<Instance> {
+        if let Some(inst) = self.claim_hold(job).await {
+            return Ok(inst);
+        }
         let image = self.image_for(job).context("no image: set container.image (this backend has no default_image)")?;
         let r = &job.resources;
         if self.pubkey.is_empty() {
@@ -528,7 +868,11 @@ impl CloudBackend {
             };
             self.step(job.id, Some(format!("asking {} for {} x{}", self.cfg.name, offer.gpu_type, offer.gpus.max(1))));
             let req = CreateReq {
-                name: format!("compute-{}-{}", job.id, hex::encode(rand::random::<[u8; 3]>())),
+                name: if job.id < 0 {
+                    format!("compute-w{}-{}", Watch::of_cost_id(job.id), hex::encode(rand::random::<[u8; 3]>()))
+                } else {
+                    format!("compute-{}-{}", job.id, hex::encode(rand::random::<[u8; 3]>()))
+                },
                 job,
                 image: image.clone(),
                 offer,
@@ -622,6 +966,92 @@ impl CloudBackend {
         Ok(inst)
     }
 
+    /// Copies an adopted run's log and outputs to the coordinator and, if asked, tears its
+    /// instance down. Its state: `forced`, else by its exit code file, else succeeded.
+    async fn collect_adopted(&self, job: &Job, inst: &Instance, a: &Adopted, forced: Option<JobState>) -> Collected {
+        let local = self.job_dir_local(job.id);
+        let _ = tokio::fs::create_dir_all(local.join("out")).await;
+        let mut exit_code = None;
+        if let Some(shell) = inst.nodes.first().and_then(|n| self.provider.shell(n).ok()) {
+            if let Some(log) = &a.log
+                && let Ok(mut r) = shell.pipe_out(&format!("cat {} 2>/dev/null || true", shell_quote(log))).await
+                && let Ok(mut f) = tokio::fs::File::create(local.join("log")).await
+            {
+                let _ = tokio::io::copy(&mut r, &mut f).await;
+            }
+            if let Some(file) = &a.exit_code_file {
+                exit_code = shell.run(&format!("cat {} 2>/dev/null || true", shell_quote(file))).await.ok().and_then(|o| o.text().trim().parse::<i32>().ok());
+            }
+            if let Some(out) = &a.outputs {
+                let glob = job.spec.keep_outputs.clone().filter(|g| g != "**" && g != "*");
+                if let Ok(data) = shell.pipe_out(&tar_dir_script(out, glob.as_deref())).await {
+                    let dest = shell_quote(&local.join("out").to_string_lossy());
+                    if let Err(e) = LocalShell
+                        .pipe_in(&format!("tar -x --no-same-owner -C {dest}; s=$?; find {dest} -type l -exec rm -f {{}} +; exit $s"), data)
+                        .await
+                    {
+                        tracing::warn!("copying outputs of adopted job {} off {}: {e:#}", job.id, inst.name);
+                    }
+                }
+            }
+        }
+        // The log file must exist for logs to be served from the coordinator from now on.
+        if !local.join("log").exists() {
+            let _ = tokio::fs::write(local.join("log"), b"").await;
+        }
+        if a.terminate {
+            match self.provider.terminate(inst).await {
+                Ok(()) => tracing::info!("{}: terminated adopted {} after job {}", self.cfg.name, inst.name, job.id),
+                Err(e) => tracing::warn!("terminating adopted {}: {e:#}", inst.name),
+            }
+        }
+        self.forget(inst).await;
+        let (state, note) = match (forced, exit_code) {
+            (Some(s), _) => (s, None),
+            (None, Some(0)) => (JobState::Succeeded, None),
+            (None, Some(_)) => (JobState::Failed, None),
+            (None, None) => (JobState::Succeeded, Some("the adopted run ended; its exit status isn't known (no exit_code_file)".to_string())),
+        };
+        let result = (Some(state), exit_code, job.started_at, Some(Utc::now()), note);
+        let (st, code, started, ended, note) = result.clone();
+        let saved = SavedOutcome { provider_id: inst.provider_id.clone(), state: st.map(|s| s.as_str().to_string()), exit_code: code, started, ended, note };
+        if let Ok(text) = serde_json::to_vec(&saved) {
+            let _ = tokio::fs::write(local.join("outcome.json"), text).await;
+        }
+        Collected { result }
+    }
+
+    /// Polls an adopted run: running while its check succeeds.
+    async fn poll_adopted(self: &Arc<Self>, job: &Job, inst: Instance, a: &Adopted) -> PollResult {
+        let id = job.id;
+        let limit = job.started_at.map(|t| t + chrono::Duration::seconds(job.resources.time_s as i64));
+        let running = PollResult { id, state: Some(JobState::Running), heartbeat: Some(Utc::now()), ..Default::default() };
+        let Some(shell) = inst.nodes.first().and_then(|n| self.provider.shell(n).ok()) else {
+            return PollResult { id, state: Some(JobState::Lost), note: Some("the adopted instance has no address".into()), ..Default::default() };
+        };
+        let check = format!("if ( {} ) >/dev/null 2>&1; then echo running; else echo ended; fi", a.running_while);
+        match tokio::time::timeout(Duration::from_secs(30), shell.run(&check)).await {
+            Ok(Ok(o)) if o.text().trim() == "running" => {
+                if limit.is_some_and(|l| Utc::now() > l) {
+                    self.spawn_collect(job.clone(), inst, Some(JobState::Timeout));
+                }
+                running
+            }
+            Ok(Ok(_)) => {
+                self.spawn_collect(job.clone(), inst, None);
+                running
+            }
+            _ => {
+                if !self.provider.alive(&inst).await.unwrap_or(true) {
+                    self.spawn_collect(job.clone(), inst, Some(JobState::Lost));
+                    return running;
+                }
+                tracing::warn!("polling adopted job {id} on {}: unreachable", inst.name);
+                PollResult { id, ..Default::default() }
+            }
+        }
+    }
+
     fn remote(&self, inst: &Instance, rank: usize) -> Result<Remote> {
         let node = inst.nodes.get(rank).with_context(|| format!("{} has no node {rank}", inst.name))?;
         Ok(Remote::with_shell(self.cfg.clone(), self.provider.shell(node)?, self.provider.root().to_string()))
@@ -630,6 +1060,9 @@ impl CloudBackend {
     /// Copies the log and kept outputs to the coordinator, then tears the instance down. The
     /// final state is reported by the next poll.
     async fn collect_and_teardown(&self, job: &Job, inst: &Instance, forced: Option<JobState>) -> Collected {
+        if let Some(a) = adopted_of(job) {
+            return self.collect_adopted(job, inst, &a, forced).await;
+        }
         let local = self.job_dir_local(job.id);
         // A superseded attempt (the job was requeued onto a new instance) only tears down.
         let current = self.instances.lock().await.get(&job.id).is_none_or(|i| i.provider_id == inst.provider_id);
@@ -769,11 +1202,20 @@ fn is_capacity_error(e: &anyhow::Error) -> bool {
 
 fn offer_fits(o: &Offer, job: &Job) -> bool {
     let r = &job.resources;
-    let type_ok = r.gpu_type.as_deref().is_none_or(|t| contains_ci(&o.gpu_type, t) || contains_ci(&o.id, t));
-    let cpus_ok = o.cpus == 0 || o.cpus >= r.cpus;
-    let mem_ok = o.mem_gb == 0 || u64::from(o.mem_gb) * 1024 >= r.mem_mb;
-    let disk_ok = o.disk_gb == 0 || u64::from(o.disk_gb) * 1024 >= r.disk_mb;
-    type_ok && cpus_ok && mem_ok && disk_ok && o.gpus == r.gpus
+    offer_fits_spec(o, r.gpu_type.as_deref(), r.gpus, r.cpus, r.mem_mb, r.disk_mb)
+}
+
+fn offer_fits_spec(o: &Offer, gpu_type: Option<&str>, gpus: u32, cpus: u32, mem_mb: u64, disk_mb: u64) -> bool {
+    let type_ok = gpu_type.is_none_or(|t| contains_ci(&o.gpu_type, t) || contains_ci(&o.id, t));
+    let cpus_ok = o.cpus == 0 || o.cpus >= cpus;
+    let mem_ok = o.mem_gb == 0 || u64::from(o.mem_gb) * 1024 >= mem_mb;
+    let disk_ok = o.disk_gb == 0 || u64::from(o.disk_gb) * 1024 >= disk_mb;
+    type_ok && cpus_ok && mem_ok && disk_ok && o.gpus == gpus
+}
+
+fn offer_fits_want(o: &Offer, w: &StockWant) -> bool {
+    offer_fits_spec(o, w.gpu_type.as_deref(), w.gpus.max(1), w.cpus, u64::from(w.mem_gb) * 1024, u64::from(w.disk_gb) * 1024)
+        && w.max_usd_per_hour.is_none_or(|m| o.usd_per_hour <= m)
 }
 
 /// Wraps the backend so `spawn_collect` can hold an `Arc` to it.
@@ -829,6 +1271,11 @@ impl Backend for Cloud {
     fn name(&self) -> &str {
         &self.0.cfg.name
     }
+    fn set_kick(&self, kick: Arc<tokio::sync::Notify>) {
+        if self.0.kick.set(kick).is_ok() && self.0.provider.lists_stock() {
+            tokio::spawn(self.0.clone().watch_stock());
+        }
+    }
     fn config(&self) -> &BackendConfig {
         &self.0.cfg
     }
@@ -873,9 +1320,9 @@ impl Backend for Cloud {
     async fn quote(&self, job: &Job, _active: &[Alloc]) -> Quote {
         let b = &self.0;
         let r = &job.resources;
-        let Some(max) = job.spec.max_cost_usd else {
+        if job.spec.max_cost_usd.is_none() {
             return Quote::no("paid backend; set max_cost_usd to allow it", true);
-        };
+        }
         if r.gpus == 0 && !b.provider.cpu_pods() {
             return Quote::no(format!("{} runs GPU jobs only", b.cfg.name), true);
         }
@@ -906,7 +1353,12 @@ impl Backend for Cloud {
                 return Quote::no(format!("regions {}; {} is limited to {}", r.regions.join(", "), b.cfg.name, configured.join(", ")), true);
             }
         }
-        let offers = match b.cached_offers(&Need::of(job, b.image_for(job).as_deref())).await {
+        // A machine a GPU watch holds for this key: no boot, no capacity to wait for.
+        if let Some((watch, o)) = b.held_for(job).await {
+            return b.price(job, &o, 0.0, o.usd_per_hour, Some(watch)).await;
+        }
+        let need = Need::of(job, b.image_for(job).as_deref());
+        let offers = match b.cached_offers(&need).await {
             Ok(o) => o,
             Err(e) => return Quote::no(format!("price lookup failed: {e:#}"), false),
         };
@@ -923,67 +1375,47 @@ impl Backend for Cloud {
             return Quote::no(format!("no{want} offer with {} GPU(s) per node", r.gpus), true);
         }
         let Some(o) = fitting.iter().find(|o| o.available) else {
+            // Poll for it as fast as the provider allows until it is placed.
+            b.want(&need);
             let place = if r.regions.is_empty() { String::new() } else { format!(" in {}", r.regions.join(", ")) };
             let mut types: Vec<&str> = fitting.iter().map(|o| o.gpu_type.as_str()).collect();
             types.sort_unstable();
             types.dedup();
             let what = if r.gpus == 0 { "the CPU machine asked".to_string() } else { format!("{} x {}", r.gpus, types.join(" / ")) };
-            return Quote::no(format!("no capacity right now{place} for {what}; compute backends {} lists what is in stock (availability.gpu_stock)", b.cfg.name), false);
-        };
-        let boot = b.boot();
-        // Providers that bill CPU and memory separately (Modal) list those rates in hosts.toml.
-        let extras = b.ccfg.cpu_rate * f64::from(r.cpus) + b.ccfg.mem_gb_rate * (r.mem_mb as f64 / 1024.0);
-        let per_hour = (o.usd_per_hour + extras) * f64::from(r.nodes);
-        // No time limit given: the job may run for as long as max_cost_usd pays for, boot included.
-        let limit = r.no_time_limit.then(|| (max / per_hour * 3600.0 - boot).floor().max(0.0) as u64);
-        if let Some(t) = limit
-            && t < MIN_OPEN_LIMIT_S
-        {
-            return Quote::no(
-                format!("max_cost_usd {max} buys only {} min at ${per_hour:.2}/h, boot included; raise it", t / 60),
-                true,
-            );
-        }
-        let hours = (limit.unwrap_or(r.time_s) as f64 + boot) / 3600.0;
-        let cost = ((per_hour * hours * 100.0).ceil() / 100.0).min(if limit.is_some() { max } else { f64::INFINITY });
-        if cost > max {
-            let cheapest = fitting.iter().map(|o| o.usd_per_hour).fold(f64::INFINITY, f64::min) * f64::from(r.nodes) * hours;
-            return Quote::no(
-                format!("cheapest offer is ~${:.2} for the full time limit, over max_cost_usd {max}", cheapest.min(cost)),
-                true,
-            );
-        }
-        if job.id > 0 {
-            b.quoted.lock().await.insert(job.id, (*o).clone());
-        }
-        let shape = Shape {
-            cpus: o.cpus.max(r.cpus),
-            mem_mb: (u64::from(o.mem_gb) * 1024).max(r.mem_mb),
-            gpus: r.gpus,
-            nodes: r.nodes,
-            offer: serde_json::to_value(o).ok(),
-            usd_per_hour: Some(per_hour),
-            time_s: limit,
-            ..Default::default()
-        };
-        let nodes = if r.nodes > 1 { format!("{} nodes x ", r.nodes) } else { String::new() };
-        Quote::Ok {
-            start: Utc::now() + chrono::Duration::seconds(boot as i64),
-            source: "provider".into(),
-            reason: {
-                let what = if o.gpus == 0 {
-                    format!("{} ({} vCPU, {} GB) at ${:.2}/h on {}", o.gpu_type, o.cpus, o.mem_gb, per_hour, b.cfg.name)
-                } else {
-                    format!("{nodes}{} x{} at ${:.2}/h on {}", o.gpu_type, o.gpus, per_hour, b.cfg.name)
-                };
-                match limit {
-                    Some(t) => format!("{what}; no time limit given, so up to {} (what max_cost_usd buys)", hm(t)),
-                    None => what,
+            // Providers that size machines per request (RunPod) may have the GPU in stock only
+            // on machines with less CPU or memory per GPU than asked: say so, it's the fix.
+            if r.gpus > 0 && (need.cpus > 0 || need.mem_gb > 0) {
+                let small = Need { cpus: 0, mem_gb: 0, ..need.clone() };
+                if let Ok(any) = b.cached_offers(&small).await {
+                    let type_ok = |x: &Offer| r.gpu_type.as_deref().is_none_or(|t| contains_ci(&x.gpu_type, t) || contains_ci(&x.id, t));
+                    let mut smaller: Vec<&str> = any.iter().filter(|x| x.available && x.gpus == r.gpus && type_ok(x)).map(|x| x.gpu_type.as_str()).collect();
+                    smaller.sort_unstable();
+                    smaller.dedup();
+                    if !smaller.is_empty() && smaller.iter().any(|t| types.contains(t)) {
+                        let per_gpu = format!("{} vCPUs and {} GB per GPU", need.cpus.div_ceil(r.gpus), need.mem_gb.div_ceil(r.gpus));
+                        return Quote::no(
+                            format!(
+                                "{} is in stock{place} on {}, but not on machines with {per_gpu}; lower cpus or mem_gb to place it now (compute is polling for the bigger size meanwhile)",
+                                smaller.join(" / "),
+                                b.cfg.name
+                            ),
+                            false,
+                        );
+                    }
                 }
-            },
-            shape,
-            cost: Some(cost),
-        }
+            }
+            return Quote::no(
+                format!(
+                    "no capacity right now{place} for {what}; compute is polling {} for it every {} and starts the job the moment it is in stock (compute backends {} lists stock)",
+                    b.cfg.name,
+                    b.poll_every().await,
+                    b.cfg.name
+                ),
+                false,
+            );
+        };
+        let cheapest = fitting.iter().map(|o| o.usd_per_hour).fold(f64::INFINITY, f64::min);
+        b.price(job, o, b.boot(), cheapest, None).await
     }
 
     async fn stage(&self, job: &Job, snapshot: &Path, files: &StageFiles) -> Result<()> {
@@ -1058,6 +1490,10 @@ impl Backend for Cloud {
                 out.push(PollResult { id: job.id, state, exit_code, started, ended, note, ..Default::default() });
                 continue;
             }
+            if let Some(a) = adopted_of(job) {
+                out.push(b.poll_adopted(job, inst, &a).await);
+                continue;
+            }
             let mut node_results = Vec::new();
             let mut reach_err = None;
             for rank in 0..inst.nodes.len() {
@@ -1121,6 +1557,18 @@ impl Backend for Cloud {
             Err(_) if job.state.is_terminal() => return Ok((Vec::new(), 0)),
             Err(e) => return Err(e),
         };
+        if let Some(a) = adopted_of(job) {
+            let Some(log) = a.log else { return Ok((Vec::new(), 0)) };
+            let node = inst.nodes.first().context("instance has no nodes")?;
+            let f = shell_quote(&log);
+            let script = format!("wc -c < {f} 2>/dev/null || echo 0\ntail -c +{} {f} 2>/dev/null | head -c {max}", offset + 1);
+            let mut r = b.provider.shell(node)?.pipe_out(&script).await?;
+            let mut data = Vec::new();
+            tokio::io::AsyncReadExt::read_to_end(&mut r, &mut data).await?;
+            let nl = data.iter().position(|c| *c == b'\n').unwrap_or(data.len());
+            let size: u64 = String::from_utf8_lossy(&data[..nl]).trim().parse().unwrap_or(0);
+            return Ok((data.get(nl + 1..).unwrap_or_default().to_vec(), size));
+        }
         b.remote(&inst, 0)?.logs(job.id, offset, max).await
     }
 
@@ -1131,6 +1579,11 @@ impl Backend for Cloud {
             return LocalShell.pipe_out(&tar_dir_script(&local_out.to_string_lossy(), glob)).await;
         }
         let inst = b.instance(job, false).await?;
+        if let Some(a) = adopted_of(job) {
+            let out = a.outputs.context("the adopted run has no outputs directory")?;
+            let node = inst.nodes.first().context("instance has no nodes")?;
+            return b.provider.shell(node)?.pipe_out(&tar_dir_script(&out, glob)).await;
+        }
         b.remote(&inst, 0)?.fetch(job.id, glob).await
     }
 
@@ -1139,7 +1592,8 @@ impl Backend for Cloud {
         let Ok(inst) = b.instance(job, false).await else { return Ok(()) };
         // Forget it now, so a requeued job gets a new instance instead of this dying one.
         b.forget(&inst).await;
-        for rank in 0..inst.nodes.len() {
+        let adopted = adopted_of(job).is_some();
+        for rank in (0..inst.nodes.len()).filter(|_| !adopted) {
             if let Ok(r) = b.remote(&inst, rank) {
                 let _ = tokio::time::timeout(Duration::from_secs(20), r.touch_cancel(job.id)).await;
             }
@@ -1166,8 +1620,11 @@ impl Backend for Cloud {
             bail!("Modal sandboxes have a timeout fixed when they are created");
         }
         let mut inst = b.instance(job, false).await?;
+        let adopted = adopted_of(job).is_some();
         for rank in 0..inst.nodes.len() {
-            b.remote(&inst, rank)?.set_time_limit(job.id, time_s).await?;
+            if !adopted {
+                b.remote(&inst, rank)?.set_time_limit(job.id, time_s).await?;
+            }
         }
         let started = job.started_at.unwrap_or_else(Utc::now);
         inst.deadline = started + chrono::Duration::seconds((time_s + COLLECT_ALLOWANCE_S) as i64);
@@ -1186,9 +1643,10 @@ impl Backend for Cloud {
     async fn availability(&self) -> Result<Value> {
         let b = &self.0;
         let offers = b.cached_offers(&Need::any_gpu()).await?;
+        let mut seen = HashSet::new();
         let available: Vec<Value> = offers
             .iter()
-            .filter(|o| o.available)
+            .filter(|o| o.available && seen.insert(o.id.clone()))
             .take(12)
             .map(|o| json!({"gpu_type": o.gpu_type, "usd_per_hour": (o.usd_per_hour * 100.0).round() / 100.0}))
             .collect();
@@ -1196,6 +1654,16 @@ impl Backend for Cloud {
         // restart until each job is polled).
         let running = b.store.costs_since(chrono::Utc::now())?.iter().filter(|r| r.4.is_none() && r.1 == b.cfg.name).count();
         let mut a = json!({"in_stock": available, "my_instances": running, "boot_estimate_s": b.boot().round()});
+        if b.provider.lists_stock() {
+            let watching = b.watched.lock().unwrap_or_else(|e| e.into_inner()).values().filter(|at| at.elapsed() < WATCH_FORGET).count();
+            let (polls, last) = *b.polls.lock().unwrap_or_else(|e| e.into_inner());
+            a["stock_polling"] = json!({
+                "needs": watching,
+                "every_s": b.poll_every().await.trim_end_matches('s').parse::<f64>().unwrap_or(0.0),
+                "polls": polls,
+                "last_poll_at": last,
+            });
+        }
         match b.provider.gpu_stock().await {
             Ok(Some(mut stock)) => {
                 if !b.ccfg.gpu_types.is_empty() {
@@ -1212,6 +1680,151 @@ impl Backend for Cloud {
         Ok(a)
     }
 
+    fn watchable(&self) -> bool {
+        self.0.provider.lists_stock()
+    }
+
+    async fn adopt(&self, provider_id: &str, spec: &Value) -> Result<Value> {
+        let b = &self.0;
+        let mut a: Adopted = serde_json::from_value(spec.clone())?;
+        let mut inst = b.provider.describe(provider_id).await?;
+        if inst.name.starts_with("compute-") {
+            bail!("{} is compute's own instance", inst.name);
+        }
+        b.provider.wait_ready(&mut inst, Instant::now() + Duration::from_secs(90)).await.with_context(|| {
+            format!("reaching {} over ssh: the coordinator's key must be authorized on it ({})", inst.name, b.pubkey.split_whitespace().take(2).collect::<Vec<_>>().join(" "))
+        })?;
+        let shell = b.provider.shell(inst.nodes.first().context("instance has no nodes")?)?;
+        // ~ in the paths: the instance's home, so later commands can quote them.
+        let home = shell.run("printf %s \"$HOME\"").await?.text();
+        let expand = |p: &mut Option<String>| {
+            if let Some(x) = p.as_mut() {
+                if x == "~" {
+                    *x = home.clone();
+                } else if let Some(rest) = x.strip_prefix("~/") {
+                    *x = format!("{home}/{rest}");
+                }
+            }
+        };
+        expand(&mut a.log);
+        expand(&mut a.outputs);
+        expand(&mut a.exit_code_file);
+        let check = format!("if ( {} ) >/dev/null 2>&1; then echo running; else echo ended; fi", a.running_while);
+        if shell.run(&check).await?.text().trim() != "running" {
+            bail!("`{}` fails on {}: the run isn't going, so there is nothing to follow", a.running_while, inst.name);
+        }
+        Ok(json!({"instance": inst, "adopted": a}))
+    }
+
+    async fn stock(&self, want: &StockWant) -> Result<Option<StockHit>> {
+        let b = &self.0;
+        let need = CloudBackend::need_of_want(want);
+        b.want(&need);
+        let offers = b.cached_offers(&need).await?;
+        Ok(offers.into_iter().find(|o| o.available && offer_fits_want(o, want)).map(|o| StockHit {
+            gpu_type: o.gpu_type,
+            gpus: o.gpus,
+            usd_per_hour: (o.usd_per_hour * 100.0).round() / 100.0,
+            region: o.region,
+        }))
+    }
+
+    async fn rent_hold(&self, watch: &Watch, idle_s: u64) -> Result<Value> {
+        let b = &self.0;
+        let want = &watch.want;
+        let cost_id = watch.cost_id(watch.rents);
+        let image = want.image.clone().or_else(|| b.ccfg.default_image.clone());
+        if b.provider.runtime() == "native" && image.is_none() {
+            bail!("{} runs the image as the machine: set the watch's image (or default_image in hosts.toml)", b.cfg.name);
+        }
+        let res = Resources {
+            nodes: 1,
+            cpus: want.cpus,
+            mem_mb: u64::from(want.mem_gb) * 1024,
+            gpus: want.gpus.max(1),
+            gpu_type: want.gpu_type.clone(),
+            time_s: idle_s,
+            disk_mb: u64::from(want.disk_gb) * 1024,
+            no_time_limit: false,
+            regions: want.regions.clone(),
+        };
+        // Lambda VMs take an image per job (under Docker); the name here only labels the hold.
+        let spec = JobSpec { container: Some(ContainerSpec { image: image.clone().unwrap_or_else(|| "none".into()), build: None }), ..Default::default() };
+        let job = Job::blank(cost_id, &format!("watch {}", watch.id), &watch.fingerprint, res, spec);
+        let need = CloudBackend::need_of_want(want);
+        let offer = b
+            .cached_offers(&need)
+            .await?
+            .into_iter()
+            .find(|o| o.available && offer_fits_want(o, want))
+            .ok_or_else(|| NoCapacity("no longer in stock".into()))?;
+        b.quoted.lock().await.insert(cost_id, offer);
+        let r = b.create_instance(&job).await;
+        b.quoted.lock().await.remove(&cost_id);
+        b.step(cost_id, None);
+        b.instances.lock().await.remove(&cost_id);
+        let inst = match r {
+            Ok(i) => i,
+            Err(e) => {
+                let _ = b.store.cost_end(cost_id, Utc::now());
+                return Err(e);
+            }
+        };
+        let now = Utc::now();
+        let held = Held {
+            watch: watch.id,
+            backend: b.cfg.name.clone(),
+            cost_id,
+            usd_per_hour: b.rate(&inst.offer, &job),
+            instance: inst,
+            key: watch.fingerprint.clone(),
+            image,
+            since: now,
+            release_at: now + chrono::Duration::seconds(idle_s as i64),
+            // A deploy watch's machine waits for the job the watch submits next (0: not yet
+            // submitted), so no other job takes it first.
+            reserved_for: (watch.action == "deploy").then_some(0),
+        };
+        tracing::info!("{}: holding {} for watch {} until {}", b.cfg.name, held.instance.name, watch.id, held.release_at);
+        b.holds.lock().await.insert(watch.id, held.clone());
+        Ok(serde_json::to_value(held)?)
+    }
+
+    async fn release_hold(&self, hold: &Value) -> Result<()> {
+        let b = &self.0;
+        let h: Held = serde_json::from_value(hold.clone())?;
+        {
+            let mut holds = b.holds.lock().await;
+            if holds.get(&h.watch).is_some_and(|x| x.instance.provider_id == h.instance.provider_id) {
+                holds.remove(&h.watch);
+            }
+        }
+        b.provider.terminate(&h.instance).await?;
+        let _ = b.store.cost_end(h.cost_id, Utc::now());
+        tracing::info!("{}: released {} held for watch {}", b.cfg.name, h.instance.name, h.watch);
+        Ok(())
+    }
+
+    async fn restore_hold(&self, hold: &Value) -> bool {
+        let b = &self.0;
+        let Ok(h) = serde_json::from_value::<Held>(hold.clone()) else { return false };
+        if b.holds.lock().await.contains_key(&h.watch) {
+            return true;
+        }
+        if !b.provider.alive(&h.instance).await.unwrap_or(true) {
+            let _ = b.store.cost_end(h.cost_id, Utc::now());
+            return false;
+        }
+        b.holds.lock().await.insert(h.watch, h);
+        true
+    }
+
+    async fn reserve_hold(&self, watch: i64, job: i64) {
+        if let Some(h) = self.0.holds.lock().await.get_mut(&watch) {
+            h.reserved_for = Some(job);
+        }
+    }
+
     async fn metrics(&self, job: &Job, history: u32) -> Result<Value> {
         let b = &self.0;
         let local = b.job_dir_local(job.id).join("metrics.jsonl");
@@ -1221,6 +1834,9 @@ impl Backend for Cloud {
             let tail = lines[lines.len().saturating_sub(history as usize)..].join("\n");
             let latest = lines.last().copied().unwrap_or("null");
             return Ok(super::parse_metrics(&format!("{latest}\n---\n{tail}")));
+        }
+        if adopted_of(job).is_some() {
+            return Ok(json!({"latest": null, "history": []}));
         }
         let inst = b.instance(job, false).await?;
         b.remote(&inst, 0)?.metrics(job.id, history).await
@@ -1235,7 +1851,10 @@ impl Backend for Cloud {
         }
         let inst = b.instance(job, false).await?;
         let node = inst.nodes.first().context("instance has no nodes")?;
-        let dir = format!("{}/out", Remote::jobdir(b.provider.root(), job.id));
+        let dir = match adopted_of(job) {
+            Some(a) => a.outputs.context("the adopted run has no outputs directory")?,
+            None => format!("{}/out", Remote::jobdir(b.provider.root(), job.id)),
+        };
         let out = b.provider.shell(node)?.run(&super::list_dir_script(&dir, glob)).await?.text();
         Ok(super::parse_listing(&out))
     }
@@ -1276,11 +1895,33 @@ impl Backend for Cloud {
                 live.get(&job_id)?.as_ref().and_then(|h| serde_json::from_value::<Instance>(h["instance"].clone()).ok()).map(|i| i.deadline)
             })
         };
+        // Machines held for GPU watches, and the jobs that took one (by provider id).
+        let mut held: HashSet<String> = b.holds.lock().await.values().map(|h| h.instance.provider_id.clone()).collect();
+        // Also those recorded with their watch but not handed back since a restart.
+        for w in b.store.watches(true, 1000)? {
+            if let Some(id) = w.hold.as_ref().and_then(|h| h["instance"]["provider_id"].as_str()) {
+                held.insert(id.to_string());
+            }
+        }
+        let taken: HashMap<String, i64> = live
+            .iter()
+            .filter_map(|(j, h)| Some((h.as_ref()?["instance"]["provider_id"].as_str()?.to_string(), *j)))
+            .chain(known.iter().map(|(j, i)| (i.provider_id.clone(), *j)))
+            .collect();
         for (id, name, cluster) in listed {
-            let Some(job_id) = name.strip_prefix("compute-").and_then(|r| r.split('-').next()).and_then(|x| x.parse::<i64>().ok()) else {
-                continue;
+            let rest = name.strip_prefix("compute-").unwrap_or("");
+            let keep = if let Some(w) = rest.strip_prefix('w') {
+                // Renting (not held yet) shows up in `known` under its negative cost id.
+                if w.split('-').next().and_then(|x| x.parse::<i64>().ok()).is_none() {
+                    continue;
+                }
+                held.contains(&id) || taken.get(&id).is_some_and(|j| (*j < 0 || live.contains_key(j)) && deadline_of(*j).is_none_or(|d| d > now))
+            } else {
+                let Some(job_id) = rest.split('-').next().and_then(|x| x.parse::<i64>().ok()) else {
+                    continue;
+                };
+                live.contains_key(&job_id) && owned.contains(&id) && deadline_of(job_id).is_none_or(|d| d > now)
             };
-            let keep = live.contains_key(&job_id) && owned.contains(&id) && deadline_of(job_id).is_none_or(|d| d > now);
             if keep {
                 continue;
             }
@@ -1288,7 +1929,7 @@ impl Backend for Cloud {
             let fake = Instance {
                 provider_id: id.clone(),
                 name: name.clone(),
-                job_id,
+                job_id: 0,
                 cluster,
                 node_count: 1,
                 nodes: Vec::new(),
@@ -1312,13 +1953,114 @@ impl Backend for Cloud {
 
 // ---------------------------------------------------------------------------- HTTP
 
-/// Calls a JSON API with curl. The request (including the API key) goes in a curl config on
-/// stdin, so no secret appears in a process list.
-async fn http(method: &str, url: &str, auth: &str, body: Option<&Value>) -> Result<Value> {
+/// Rate-limit headers of a response.
+#[derive(Default, Debug)]
+struct Meta {
+    /// IETF `RateLimit` (RunPod): `"minute";r=176;t=26, "hour";r=7181;t=2906, ...`.
+    ratelimit: Option<String>,
+    /// `Retry-After` in seconds.
+    retry_after: Option<u64>,
+}
+
+/// Paces one provider's API calls under its rate limits, shared by every call to it (the
+/// capacity watcher, launches, status checks), so the watcher can poll as fast as the limits
+/// allow without the other calls being refused. Requests are spaced at least `min_gap` apart,
+/// and where the provider sends `RateLimit` headers, far enough apart that what is left of every
+/// window lasts until it resets. A 429 (or an empty window) holds every call until the reset.
+pub struct Gate {
+    min_gap: Duration,
+    st: Mutex<GateState>,
+}
+
+struct GateState {
+    next: Instant,
+    gap: Duration,
+    until: Option<Instant>,
+}
+
+/// Share of a window's remaining quota the gate lets this daemon spend (the rest is headroom
+/// for other clients of the same account, such as a script polling the API by hand).
+const GATE_SHARE: f64 = 0.85;
+
+impl Gate {
+    fn new(min_gap: Duration) -> Gate {
+        Gate { min_gap, st: Mutex::new(GateState { next: Instant::now(), gap: min_gap, until: None }) }
+    }
+
+    /// Waits for this call's turn.
+    async fn wait(&self) {
+        let at = {
+            let mut s = self.st.lock().await;
+            let now = Instant::now();
+            let mut at = s.next.max(now);
+            if let Some(u) = s.until {
+                if u > now {
+                    at = at.max(u);
+                } else {
+                    s.until = None;
+                }
+            }
+            s.next = at + s.gap;
+            at
+        };
+        tokio::time::sleep_until(at.into()).await;
+    }
+
+    async fn observe(&self, m: &Meta) {
+        let now = Instant::now();
+        let mut gap = self.min_gap;
+        let mut until: Option<Instant> = None;
+        for part in m.ratelimit.as_deref().unwrap_or("").split(',') {
+            let field = |k: &str| part.split(';').find_map(|f| f.trim().strip_prefix(k)?.parse::<f64>().ok());
+            let (Some(r), Some(t)) = (field("r="), field("t=")) else { continue };
+            if r < 1.0 {
+                until = until.max(Some(now + Duration::from_secs_f64(t.max(1.0))));
+            } else {
+                gap = gap.max(Duration::from_secs_f64(t.max(1.0) / (r * GATE_SHARE)));
+            }
+        }
+        if let Some(s) = m.retry_after {
+            until = until.max(Some(now + Duration::from_secs(s.max(1))));
+        }
+        let mut s = self.st.lock().await;
+        s.gap = gap;
+        if until.is_some() {
+            s.until = s.until.max(until);
+        }
+    }
+
+    /// Seconds between requests now.
+    pub async fn gap(&self) -> f64 {
+        self.st.lock().await.gap.as_secs_f64()
+    }
+}
+
+/// A JSON API call paced by `gate`.
+async fn gated(gate: &Gate, method: &str, url: &str, auth: &str, body: Option<&Value>) -> Result<Value> {
+    gate.wait().await;
+    let (code, text, meta) = http_raw(method, url, auth, body).await?;
+    gate.observe(&meta).await;
+    decode(method, url, code, &text)
+}
+
+fn decode(method: &str, url: &str, code: u16, body: &str) -> Result<Value> {
+    if code >= 400 {
+        bail!("{method} {url}: HTTP {code}: {}", super::tail(body, 600));
+    }
+    if body.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(body).with_context(|| format!("{method} {url}: response is not JSON"))
+}
+
+/// Calls a JSON API with curl and returns the status, body and rate-limit headers (an error
+/// only when there was no response at all). The request (including the API key) goes in a curl
+/// config on stdin, so no secret appears in a process list.
+async fn http_raw(method: &str, url: &str, auth: &str, body: Option<&Value>) -> Result<(u16, String, Meta)> {
     use tokio::io::AsyncWriteExt;
     let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
     let mut cfg = format!(
-        "url = \"{}\"\nrequest = \"{method}\"\nheader = \"{}\"\nheader = \"Accept: application/json\"\nsilent\nshow-error\nmax-time = 90\nwrite-out = \"\\n%{{http_code}}\"\n",
+        "url = \"{}\"\nrequest = \"{method}\"\nheader = \"{}\"\nheader = \"Accept: application/json\"\nsilent\nshow-error\nmax-time = 90\nwrite-out = \"\\n%header{{ratelimit}}\\n%header{{retry-after}}\\n%{{http_code}}\"\n",
         esc(url),
         esc(auth)
     );
@@ -1340,18 +2082,18 @@ async fn http(method: &str, url: &str, auth: &str, body: Option<&Value>) -> Resu
     }
     let out = child.wait_with_output().await?;
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
-    let (body, code) = text.rsplit_once('\n').unwrap_or(("", text.as_str()));
-    let code: u16 = code.trim().parse().unwrap_or(0);
+    // body \n ratelimit \n retry-after \n code
+    let mut parts = text.rsplitn(4, '\n');
+    let code: u16 = parts.next().unwrap_or("").trim().parse().unwrap_or(0);
+    // curl before 7.84 has no %header{}: it prints the text as is.
+    let header = |s: Option<&str>| s.map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("%header")).map(str::to_string);
+    let retry_after = header(parts.next()).and_then(|s| s.parse().ok());
+    let ratelimit = header(parts.next());
+    let body = parts.next().unwrap_or("").to_string();
     if !out.status.success() || code == 0 {
         bail!("{method} {url}: {}", String::from_utf8_lossy(&out.stderr).trim());
     }
-    if code >= 400 {
-        bail!("{method} {url}: HTTP {code}: {}", super::tail(body, 600));
-    }
-    if body.trim().is_empty() {
-        return Ok(Value::Null);
-    }
-    serde_json::from_str(body).with_context(|| format!("{method} {url}: response is not JSON"))
+    Ok((code, body, Meta { ratelimit, retry_after }))
 }
 
 fn read_key(path: &Path) -> Result<String> {
@@ -1456,6 +2198,7 @@ pub struct RunPod {
     tier: String,
     disk_gb: u32,
     regions: Vec<String>,
+    gate: Gate,
 }
 
 const RUNPOD: &str = "https://api.runpod.io/v2";
@@ -1473,28 +2216,34 @@ impl RunPod {
             tier: c.tier.clone().unwrap_or_else(|| "SECURE".into()).to_ascii_uppercase(),
             disk_gb: c.disk_gb,
             regions: c.regions.clone(),
+            // 180 a minute at most; the headers usually make it slower (the daily quota).
+            gate: Gate::new(Duration::from_millis(350)),
         }
     }
     fn auth(&self) -> Result<String> {
         Ok(format!("Authorization: Bearer {}", read_key(&self.key_file)?))
     }
-    /// Retries rate limits (180 requests a minute per account), and for reads also server and
-    /// network errors. A create isn't retried on those: it may have gone through (the sweep
-    /// removes a duplicate).
+    /// Paced by the account's limits (its `RateLimit` headers: per minute, hour and day).
+    /// Retries rate limits, and for reads also server and network errors. A create isn't
+    /// retried on those: it may have gone through (the sweep removes a duplicate).
     async fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value> {
         let url = format!("{RUNPOD}{path}");
         let auth = self.auth()?;
         let mut attempt = 0;
         loop {
-            match http(method, &url, &auth, body).await {
+            match gated(&self.gate, method, &url, &auth, body).await {
                 Err(e) if attempt < 4 => {
                     let s = format!("{e}");
-                    let transient = s.contains("HTTP 429") || (method != "POST" && (s.contains("HTTP 50") || !s.contains("HTTP ")));
+                    let limited = s.contains("HTTP 429");
+                    let transient = limited || (method != "POST" && (s.contains("HTTP 50") || !s.contains("HTTP ")));
                     if !transient {
                         return Err(e);
                     }
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_secs(5 << attempt)).await;
+                    // The gate holds a rate-limited call until Retry-After itself.
+                    if !limited {
+                        tokio::time::sleep(Duration::from_secs(5 << attempt)).await;
+                    }
                 }
                 r => return r,
             }
@@ -1578,6 +2327,10 @@ impl RunPod {
 
 #[async_trait]
 impl Provider for RunPod {
+    fn gate(&self) -> Option<&Gate> {
+        Some(&self.gate)
+    }
+
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>> {
         let regions = allowed_regions(&self.regions, &need.regions);
         if need.gpus == 0 {
@@ -1737,6 +2490,39 @@ impl Provider for RunPod {
         Ok(Instance { provider_id: id, name: req.name.clone(), job_id: req.job.id, cluster: false, node_count: 1, nodes: Vec::new(), created_at: now, deadline, offer })
     }
 
+    async fn describe(&self, provider_id: &str) -> Result<Instance> {
+        let p = self.call("GET", &format!("/pods/{provider_id}"), None).await?;
+        if p["status"].as_str() != Some("RUNNING") {
+            bail!("pod {provider_id} is {} (only a running one can be adopted)", p["status"]);
+        }
+        if p["cluster"].is_object() {
+            bail!("pod {provider_id} is part of a cluster: clusters can't be adopted");
+        }
+        let g = &p["gpu"];
+        let now = Utc::now();
+        Ok(Instance {
+            provider_id: provider_id.to_string(),
+            name: p["name"].as_str().unwrap_or(provider_id).to_string(),
+            job_id: 0,
+            cluster: false,
+            node_count: 1,
+            nodes: Vec::new(),
+            created_at: now,
+            deadline: now + chrono::Duration::days(365),
+            offer: Offer {
+                id: g["id"].as_str().unwrap_or_default().to_string(),
+                gpu_type: g["id"].as_str().unwrap_or("CPU").to_string(),
+                gpus: g["count"].as_u64().unwrap_or(0) as u32,
+                cpus: g["vcpuCount"].as_u64().or(p["vcpuCount"].as_u64()).unwrap_or(0) as u32,
+                mem_gb: p["memoryInGb"].as_u64().or(g["memory"].as_u64()).unwrap_or(0) as u32,
+                usd_per_hour: p["cost"].as_f64().unwrap_or(0.0),
+                available: true,
+                region: p["dataCenterId"].as_str().map(str::to_string),
+                disk_gb: 0,
+            },
+        })
+    }
+
     async fn wait_ready(&self, inst: &mut Instance, deadline: Instant) -> Result<()> {
         let mut running_since: Option<Instant> = None;
         loop {
@@ -1876,13 +2662,38 @@ pub struct Lambda {
     key_file: std::path::PathBuf,
     regions: Vec<String>,
     key_name: Mutex<Option<String>>,
+    gate: Gate,
+    /// The last `/instance-types` listing: one read serves every need polled together.
+    types: Mutex<Option<(Instant, Value)>>,
 }
+
+/// How long one `/instance-types` read is reused.
+const LAMBDA_TYPES_TTL: Duration = Duration::from_millis(1500);
 
 const LAMBDA: &str = "https://cloud.lambda.com/api/v1";
 
 impl Lambda {
     fn new(key_file: &Path, c: &CloudConfig) -> Lambda {
-        Lambda { key_file: key_file.to_path_buf(), regions: c.regions.clone(), key_name: Mutex::new(None) }
+        Lambda {
+            key_file: key_file.to_path_buf(),
+            regions: c.regions.clone(),
+            key_name: Mutex::new(None),
+            // Lambda allows about one request a second (launches: one every 10-12 seconds).
+            gate: Gate::new(Duration::from_millis(1050)),
+            types: Mutex::new(None),
+        }
+    }
+    /// `/instance-types`, read at most every LAMBDA_TYPES_TTL.
+    async fn instance_types(&self) -> Result<Value> {
+        let mut cached = self.types.lock().await;
+        if let Some((at, v)) = cached.as_ref()
+            && at.elapsed() < LAMBDA_TYPES_TTL
+        {
+            return Ok(v.clone());
+        }
+        let v = self.call("GET", "/instance-types", None).await?;
+        *cached = Some((Instant::now(), v.clone()));
+        Ok(v)
     }
     /// Retries rate-limited calls: Lambda allows about one request a second, and one launch
     /// every 12 seconds.
@@ -1890,7 +2701,7 @@ impl Lambda {
         let auth = format!("Authorization: Bearer {}", read_key(&self.key_file)?);
         let mut attempt = 0;
         loop {
-            match http(method, &format!("{LAMBDA}{path}"), &auth, body).await {
+            match gated(&self.gate, method, &format!("{LAMBDA}{path}"), &auth, body).await {
                 Err(e) if attempt < 5 && format!("{e}").contains("HTTP 429") => {
                     attempt += 1;
                     let wait = if path.ends_with("/launch") { 13 } else { 2 * attempt };
@@ -1933,6 +2744,10 @@ impl Provider for Lambda {
         true
     }
 
+    fn gate(&self) -> Option<&Gate> {
+        Some(&self.gate)
+    }
+
     fn configured_regions(&self) -> &[String] {
         &self.regions
     }
@@ -1940,7 +2755,7 @@ impl Provider for Lambda {
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>> {
         let gpus = need.gpus;
         let allowed = allowed_regions(&self.regions, &need.regions);
-        let v = self.call("GET", "/instance-types", None).await?;
+        let v = self.instance_types().await?;
         let mut out = Vec::new();
         for (name, t) in v["data"].as_object().into_iter().flatten() {
             let it = &t["instance_type"];
@@ -1950,9 +2765,14 @@ impl Provider for Lambda {
             if n != gpus.max(1) || it["architecture"].as_str().is_some_and(|a| a != "x86_64") {
                 continue;
             }
-            let regions: Vec<String> = t["regions_with_capacity_available"].as_array().into_iter().flatten().filter_map(|r| r["name"].as_str().map(str::to_string)).collect();
-            let region = if allowed.is_empty() { regions.first().cloned() } else { regions.iter().find(|r| allowed.iter().any(|a| a.eq_ignore_ascii_case(r))).cloned() };
-            out.push(Offer {
+            let regions: Vec<String> = t["regions_with_capacity_available"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|r| r["name"].as_str().map(str::to_string))
+                .filter(|r| allowed.is_empty() || allowed.iter().any(|a| a.eq_ignore_ascii_case(r)))
+                .collect();
+            let offer = |region: Option<String>| Offer {
                 id: name.clone(),
                 gpu_type: it["gpu_description"].as_str().unwrap_or(name).to_string(),
                 gpus: n,
@@ -1962,14 +2782,20 @@ impl Provider for Lambda {
                 available: region.is_some(),
                 region,
                 disk_gb: specs["storage_gib"].as_u64().unwrap_or(0) as u32,
-            });
+            };
+            // One offer per region with capacity, so a launch refused in one region (the
+            // listing lags behind launches) goes on to the next instead of waiting.
+            if regions.is_empty() {
+                out.push(offer(None));
+            }
+            out.extend(regions.into_iter().map(|r| offer(Some(r))));
         }
         Ok(out)
     }
 
     /// Every instance size with capacity, grouped by GPU type: some types only come as 8x.
     async fn gpu_stock(&self) -> Result<Option<Vec<GpuStock>>> {
-        let v = self.call("GET", "/instance-types", None).await?;
+        let v = self.instance_types().await?;
         let mut by_type: BTreeMap<String, GpuStock> = BTreeMap::new();
         for (name, t) in v["data"].as_object().into_iter().flatten() {
             let it = &t["instance_type"];
@@ -2033,6 +2859,38 @@ impl Provider for Lambda {
             created_at: now,
             deadline: now + chrono::Duration::seconds(req.timeout_s as i64),
             offer: req.offer.clone(),
+        })
+    }
+
+    async fn describe(&self, provider_id: &str) -> Result<Instance> {
+        let v = self.call("GET", &format!("/instances/{provider_id}"), None).await?;
+        let d = &v["data"];
+        if d["status"].as_str() != Some("active") {
+            bail!("instance {provider_id} is {} (only an active one can be adopted)", d["status"]);
+        }
+        let it = &d["instance_type"];
+        let specs = &it["specs"];
+        let now = Utc::now();
+        Ok(Instance {
+            provider_id: provider_id.to_string(),
+            name: d["name"].as_str().unwrap_or(provider_id).to_string(),
+            job_id: 0,
+            cluster: false,
+            node_count: 1,
+            nodes: Vec::new(),
+            created_at: now,
+            deadline: now + chrono::Duration::days(365),
+            offer: Offer {
+                id: it["name"].as_str().unwrap_or_default().to_string(),
+                gpu_type: it["gpu_description"].as_str().or(it["name"].as_str()).unwrap_or_default().to_string(),
+                gpus: specs["gpus"].as_u64().unwrap_or(0) as u32,
+                cpus: specs["vcpus"].as_u64().unwrap_or(0) as u32,
+                mem_gb: specs["memory_gib"].as_u64().unwrap_or(0) as u32,
+                usd_per_hour: it["price_cents_per_hour"].as_f64().unwrap_or(0.0) / 100.0,
+                available: true,
+                region: d["region"]["name"].as_str().map(str::to_string),
+                disk_gb: specs["storage_gib"].as_u64().unwrap_or(0) as u32,
+            },
         })
     }
 
@@ -2183,6 +3041,10 @@ impl Shell for ModalShell {
 
 #[async_trait]
 impl Provider for Modal {
+    fn lists_stock(&self) -> bool {
+        false
+    }
+
     async fn offers(&self, need: &Need) -> Result<Vec<Offer>> {
         let gpus = need.gpus;
         // No pricing API: the rate table is the offer list; availability is learned at create.

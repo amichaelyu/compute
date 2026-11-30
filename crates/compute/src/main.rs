@@ -191,6 +191,32 @@ enum Cmd {
         #[arg(long)]
         wait: bool,
     },
+    /// Watch RunPod/Lambda for a GPU: a JSON file, "-" for stdin, or inline JSON, e.g.
+    /// '{"gpu_type": "H100", "gpus": 2, "action": "hold", "max_usd_per_hour": 10, "hold_for": "1h"}'.
+    /// action: notify (record when it's in stock), hold (rent it and keep it for your next job
+    /// that fits), deploy (rent it and run "job", a job request; its snapshot "auto" uploads the repo)
+    GpuWatch {
+        spec: String,
+        /// Block until the GPU is seen (notify) or the watch changes state
+        #[arg(long)]
+        wait: bool,
+    },
+    /// GPU watches: the live ones (--all for ended ones too), or one by id (--wait blocks until
+    /// the GPU is seen again or the watch changes state)
+    GpuWatches {
+        id: Option<i64>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Cancel a GPU watch (a machine it holds is released)
+    GpuWatchCancel { id: i64 },
+    /// Follow a run on a RunPod/Lambda instance launched outside compute: logs, cost, and
+    /// outputs copied plus the instance torn down when it ends. A JSON file, "-" or inline JSON:
+    /// {"backend", "instance_id", "title", "running_while": "pgrep -f train.py", "log": "~/train.log",
+    /// "outputs": "~/out", "exit_code_file"?, "terminate"? (default true), "time"?, "max_cost_usd"?}
+    Adopt { spec: String },
     /// Cloud spend this month
     Budget,
     /// Call any API path: compute api GET /v1/jobs, compute api POST /v1/jobs job.json
@@ -391,6 +417,31 @@ fn real_main() -> Result<()> {
         }
         Cmd::Secrets => print_json(&c.get("/v1/secrets")?)?,
         Cmd::Budget => print_json(&c.get("/v1/budget")?)?,
+        Cmd::GpuWatch { spec, wait } => {
+            let mut req = json_arg(&spec)?;
+            if req["job"].is_object() {
+                let snap = req["job"]["snapshot"].as_str().unwrap_or("auto");
+                if snap == "auto" || snap.is_empty() {
+                    req["job"]["snapshot"] = snapshot(&c, None, None)?.into();
+                }
+            }
+            let v = c.post("/v1/watches", &req)?;
+            let id = v["id"].as_i64().unwrap_or(0);
+            if wait {
+                return wait_watch(&c, id);
+            }
+            print_json(&v)?;
+            eprintln!("watch {id}: follow it with: compute gpu-watches {id} --wait");
+        }
+        Cmd::GpuWatches { id: Some(id), wait, .. } => {
+            if wait {
+                return wait_watch(&c, id);
+            }
+            print_json(&c.get(&format!("/v1/watches/{id}"))?)?;
+        }
+        Cmd::GpuWatches { id: None, all, .. } => print_json(&c.get(if all { "/v1/watches?state=all" } else { "/v1/watches" })?)?,
+        Cmd::GpuWatchCancel { id } => print_json(&c.post(&format!("/v1/watches/{id}/cancel"), &json!({}))?)?,
+        Cmd::Adopt { spec } => print_json(&c.post("/v1/jobs/adopt", &json_arg(&spec)?)?)?,
         Cmd::Report { title, kind, job, body } => {
             let mut req = json!({"kind": kind, "title": title, "body": read_text(&body)?});
             if let Some(j) = job {
@@ -676,4 +727,27 @@ fn parse_duration(s: &str) -> Option<i64> {
         };
     }
     Some(total)
+}
+
+/// JSON from a file, "-" (stdin) or the argument itself.
+fn json_arg(arg: &str) -> Result<Value> {
+    if arg == "-" || Path::new(arg).is_file() {
+        serde_json::from_str(&read_text(arg)?).context("not JSON")
+    } else {
+        serde_json::from_str(arg).context("not JSON (or a file)")
+    }
+}
+
+/// Waits until watch `id` sees its GPU again or changes state, then prints it.
+fn wait_watch(c: &Client, id: i64) -> Result<()> {
+    let first = c.get(&format!("/v1/watches/{id}"))?;
+    let seen = first["seen_count"].as_u64().unwrap_or(0);
+    loop {
+        // A timed-out wait (at most 90 s through Cloudflare) or a network blip: wait again.
+        match c.get(&format!("/v1/watches/{id}/wait?timeout=600&seen={seen}")) {
+            Ok(v) if v["timed_out"] != true => return print_json(&v),
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(std::time::Duration::from_secs(5)),
+        }
+    }
 }

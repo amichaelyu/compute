@@ -116,12 +116,14 @@ export function useNow(every = 30_000) {
   return now;
 }
 
-export type Route = { view: "jobs" | "backends" | "users"; job: number | null };
+export type Route = { view: "jobs" | "backends" | "users" | "fleet"; job: number | null };
 
 function parseHash(h: string): Route {
   const parts = h.replace(/^#\/?/, "").split("/").filter(Boolean);
   if (parts[0] === "backends") return { view: "backends", job: null };
   if (parts[0] === "users") return { view: "users", job: null };
+  // The fleet keeps its place behind a job's panel: #/fleet/jobs/<id>.
+  if (parts[0] === "fleet") return { view: "fleet", job: parts[1] === "jobs" && /^\d+$/.test(parts[2] ?? "") ? Number(parts[2]) : null };
   if (parts[0] === "jobs" && parts[1] && /^\d+$/.test(parts[1])) return { view: "jobs", job: Number(parts[1]) };
   return { view: "jobs", job: null };
 }

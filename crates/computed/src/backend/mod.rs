@@ -162,6 +162,9 @@ pub trait Backend: Send + Sync {
     fn cpu_jobs(&self) -> bool {
         false
     }
+    /// Hands a cloud backend the scheduler's wake-up, to call when stock turns up (and starts
+    /// its capacity watcher).
+    fn set_kick(&self, _kick: Arc<tokio::sync::Notify>) {}
     async fn probe(&self) -> Result<Probe>;
     async fn quote(&self, job: &Job, active: &[Alloc]) -> Quote;
     /// Puts the snapshot, runner and job files on the backend.
@@ -178,6 +181,35 @@ pub trait Backend: Send + Sync {
         bail!("{} can't change a running job's time limit", self.name())
     }
     async fn availability(&self) -> Result<serde_json::Value>;
+    /// Cloud backends: follows a run on an instance launched outside compute (by provider id).
+    /// `spec` is the `Adopted` record; returns the job's handle.
+    async fn adopt(&self, _provider_id: &str, _spec: &serde_json::Value) -> Result<serde_json::Value> {
+        bail!("{} can't adopt instances (RunPod and Lambda can)", self.name())
+    }
+    /// Whether GPU watches can watch this backend (a cloud with a stock listing).
+    fn watchable(&self) -> bool {
+        false
+    }
+    /// The cheapest machine in stock now that `want` would take, from the latest listing; also
+    /// keeps the capacity watcher polling for it.
+    async fn stock(&self, _want: &crate::model::StockWant) -> Result<Option<crate::model::StockHit>> {
+        Ok(None)
+    }
+    /// Rents a machine for GPU watch `watch` and keeps it idle, for `idle_s` at most, for a job
+    /// of the same key to take. Returns the hold, which the watch stores.
+    async fn rent_hold(&self, _watch: &crate::model::Watch, _idle_s: u64) -> Result<serde_json::Value> {
+        bail!("{} can't hold machines", self.name())
+    }
+    /// Terminates a held machine and closes its cost record.
+    async fn release_hold(&self, _hold: &serde_json::Value) -> Result<()> {
+        Ok(())
+    }
+    /// Takes back a hold stored before a restart; false if its machine is gone.
+    async fn restore_hold(&self, _hold: &serde_json::Value) -> bool {
+        false
+    }
+    /// Keeps a held machine for one job (a deploy watch's).
+    async fn reserve_hold(&self, _watch: i64, _job: i64) {}
     /// A shell and root for the backend's host (`None`) or for a job's own instance (cloud).
     async fn shell_for(&self, job: Option<&Job>) -> Result<(Arc<dyn Shell>, String)>;
     /// Unpacks a snapshot (no `uv sync`) and returns its directory; used for image builds.

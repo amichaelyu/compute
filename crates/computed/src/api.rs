@@ -47,6 +47,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/snapshots", post(upload_snapshot).layer(DefaultBodyLimit::disable()))
         .route("/v1/snapshots/{id}", axum::routing::head(head_snapshot))
         .route("/v1/jobs", post(submit).get(list_jobs))
+        .route("/v1/jobs/adopt", post(adopt_job))
         .route("/v1/jobs/{id}", get(get_job).patch(edit_job))
         .route("/v1/jobs/{id}/wait", get(wait_job))
         .route("/v1/jobs/{id}/logs", get(job_logs))
@@ -68,11 +69,16 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/images", get(list_images))
         .route("/v1/images/{key}/logs", get(image_logs))
         .route("/v1/budget", get(budget))
+        .route("/v1/fleet", get(crate::fleet::fleet))
         .route("/v1/whoami", get(whoami))
         .route("/v1/reports", post(file_report).get(list_reports))
         .route("/v1/reports/{id}", get(get_report))
         .route("/v1/reports/{id}/close", post(close_report))
         .route("/v1/reports/{id}/wait", get(wait_report))
+        .route("/v1/watches", post(create_watch).get(list_watches))
+        .route("/v1/watches/{id}", get(get_watch))
+        .route("/v1/watches/{id}/cancel", post(cancel_watch))
+        .route("/v1/watches/{id}/wait", get(wait_watch))
         .route("/v1/users", get(list_users).post(add_user).delete(remove_user))
         .route("/v1/users/access", put(set_user_access))
         .route("/v1/install", get(install_script))
@@ -264,6 +270,9 @@ const GUEST_RESTRICTIONS: &[&str] = &[
 
 /// Changes within v1 that a running agent should know about, newest first.
 const CHANGES: &[(&str, &str)] = &[
+    ("2026-11-29", "Cloud capacity is polled as fast as each provider's rate limits allow (RunPod: from its RateLimit headers; Lambda: about once a second) while a job waits for it, and the job is placed the moment the GPU is in stock (was: every 2 minutes). Lambda launches try every region with stock. A RunPod job that asks for more CPU or memory per GPU than the machines in stock have says so in its reason. GET /v1/backends/{name} availability.stock_polling: {needs, every_s, polls, last_poll_at}."),
+    ("2026-11-29", "POST /v1/jobs/adopt (owner keys) brings a run on a RunPod or Lambda instance launched outside compute under it: {backend, instance_id, title, running_while, log?, outputs?, exit_code_file?, terminate? (default true), time?, max_cost_usd?}. The coordinator's ssh key must be authorized on the instance. The job is running at once: GET /v1/jobs/{id}/logs tails `log`, its cost counts against the budget, and when `running_while` (a shell command on the instance, e.g. \"pgrep -f train.py\") stops succeeding, `outputs` and the log are copied to the coordinator and the instance is terminated. State: by the number in exit_code_file if given, else succeeded. Cancelling it terminates the instance. CLI: compute adopt."),
+    ("2026-11-29", "GPU watches (owner keys): POST /v1/watches {gpu_type, gpus, backends?, cpus?, mem_gb?, disk_gb?, regions?, max_usd_per_hour, action, count?, hold_for?, expires?, image?, job?} polls RunPod and Lambda for a GPU and, when it is in stock: action \"notify\" records it (sightings, seen_count, in_stock); \"hold\" rents it at once and keeps it idle for up to hold_for (default 1h) until one of your jobs that fits is placed on it (no capacity wait, no boot); \"deploy\" rents it and runs `job` (a job request, with max_cost_usd) on it. count: machines to rent before the watch is done. Holds bill while idle and count against budget.hourly_usd. GET /v1/watches (?state=all), GET /v1/watches/{id}, POST /v1/watches/{id}/cancel (releases a held machine), GET /v1/watches/{id}/wait?seen=N&timeout=S returns when the GPU is seen more than N times or the watch changes state. CLI: compute gpu-watch, compute gpu-watches, compute gpu-watch-cancel."),
     ("2026-11-29", "GET /v1/jobs/{id} of a cloud job: cost_usd is the cost so far while its instance runs (it was null until the end), and estimated_cost_usd is that plus usd_per_hour up to estimated_finish (the final cost once it ends)."),
     ("2026-11-27", "Temperatures: GET /v1/backends/{name} on a local host has availability.temperature, {cpu_c, cpu_speed_limit_pct, gpus: [{index, temp_c}]} (cpu_c on Linux; macOS has no unprivileged CPU sensor and reports cpu_speed_limit_pct, 100 unless thermal throttling), or null without sensors. GPU samples in GET /v1/jobs/{id}/metrics carry temp_c (from jobs whose runner started after this change)."),
     ("2026-11-27", "A staging job on a cloud backend carries `stage`, what it is doing now: \"asking lambda for H100 (80 GB SXM5) x1\", \"waiting for lambda to assign the GPUs\" (the instance is booting), \"setting up the machine\", \"copying code\"."),
@@ -2350,4 +2359,423 @@ async fn budget(State(s): State<AppState>, _sess: Session) -> ApiResult<Json<Val
             "ended_at": fmt_opt(&s.tz, *en), "cost_usd": cost.map(round2),
         })).collect::<Vec<_>>(),
     })))
+}
+
+// ------------------------------------------------------------------ GPU watches
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WatchReq {
+    title: Option<String>,
+    backends: Option<Vec<String>>,
+    gpu_type: Option<String>,
+    gpus: Option<u32>,
+    cpus: Option<u32>,
+    mem_gb: Option<u32>,
+    disk_gb: Option<u32>,
+    regions: Option<Vec<String>>,
+    max_usd_per_hour: Option<f64>,
+    image: Option<String>,
+    action: Option<String>,
+    count: Option<u32>,
+    hold_for: Option<String>,
+    expires: Option<String>,
+    job: Option<Value>,
+}
+
+fn watch_json(tz: &Tz, w: &crate::model::Watch) -> Value {
+    let mut v = json!({
+        "id": w.id,
+        "title": w.title,
+        "state": w.state,
+        "action": w.action,
+        "backends": w.backends,
+        "want": w.want,
+        "count": w.count,
+        "left": w.left,
+        "hold_for_s": w.hold_s,
+        "owner": w.owner,
+        "created_at": fmt(tz, w.created_at),
+        "expires_at": fmt(tz, w.expires_at),
+        "ended_at": fmt_opt(tz, w.ended_at),
+        "in_stock": w.in_stock,
+        "seen_count": w.seen_count,
+        "sightings": w.sightings.iter().rev().map(|x| {
+            let mut s = json!({"at": fmt(tz, x.at), "backend": x.backend, "gone_at": fmt_opt(tz, x.gone_at)});
+            if let (Some(o), Value::Object(h)) = (s.as_object_mut(), serde_json::to_value(&x.hit).unwrap_or_default()) {
+                o.extend(h);
+            }
+            s
+        }).collect::<Vec<_>>(),
+        "renting_on": w.renting_on,
+        "jobs": w.jobs,
+        "note": w.note,
+    });
+    if let Some(h) = &w.hold {
+        let i = &h["instance"];
+        v["hold"] = json!({
+            "backend": h["backend"],
+            "instance": i["name"],
+            "gpu_type": i["offer"]["gpu_type"],
+            "gpus": i["offer"]["gpus"],
+            "region": i["offer"]["region"],
+            "usd_per_hour": h["usd_per_hour"],
+            "since": h["since"],
+            "release_at": h["release_at"],
+            "reserved_for": h["reserved_for"],
+        });
+    }
+    if let Some(j) = &w.job {
+        v["job"] = json!({"title": j.title, "command": j.command, "max_cost_usd": j.spec.max_cost_usd});
+    }
+    v
+}
+
+/// The job a deploy watch runs, checked as a submit is (owner keys only: no guest rules).
+async fn watch_job(s: &AppState, sess: &Session, raw: Value) -> ApiResult<NewJob> {
+    let mut req: JobRequest = serde_json::from_value(raw)
+        .map_err(|e| ApiError::bad_request(format!("invalid job in the watch: {e}"), "the same fields as POST /v1/jobs"))?;
+    if req.title.chars().count() > 80 {
+        req.title = format!("{}…", req.title.chars().take(79).collect::<String>().trim_end());
+    }
+    let res = req.validate()?;
+    if req.array.is_some() {
+        return Err(ApiError::bad_request("a deploy watch runs one job per machine: no `array`", "set the watch's count instead"));
+    }
+    if req.max_cost_usd.is_none() {
+        return Err(ApiError::bad_request("the watch's job needs max_cost_usd", "it runs on a paid backend"));
+    }
+    if res.nodes > 1 || res.gpus == 0 {
+        return Err(ApiError::bad_request("a deploy watch's job runs on one GPU machine", "nodes 1, gpus 1 or more"));
+    }
+    if !s.sched.snapshots.exists(&req.snapshot) {
+        return Err(ApiError::new(StatusCode::BAD_REQUEST, "snapshot_missing", format!("snapshot {} is not stored", req.snapshot), "upload it with POST /v1/snapshots first"));
+    }
+    s.sched.secrets.check(&s.sched.store, &sess.fingerprint, &req.secrets)?;
+    let spec = build_spec(s, &req, false).await?;
+    if spec.has_deps() {
+        return Err(ApiError::bad_request("a deploy watch's job can't wait for other jobs", "drop after_ok/after_any/inputs"));
+    }
+    s.sched.snapshots.touch(&req.snapshot)?;
+    Ok(NewJob {
+        array_id: None,
+        array_index: None,
+        title: req.title.clone(),
+        description: req.description.clone(),
+        command: req.command.clone(),
+        snapshot: req.snapshot.clone(),
+        resources: res,
+        backends: None,
+        os: req.os.clone(),
+        env: req.env.clone(),
+        secrets: req.secrets.clone(),
+        retries: req.retries,
+        priority: req.priority,
+        idempotency_key: None,
+        key_fingerprint: sess.fingerprint.clone(),
+        spec,
+    })
+}
+
+async fn create_watch(State(s): State<AppState>, sess: Session, body: Result<Json<WatchReq>, JsonRejection>) -> ApiResult<Response> {
+    sess.require_full()?;
+    sess.require_not_guest("watch GPUs (holds rent machines)")?;
+    let Json(req) = body.map_err(json_err)?;
+    let action = req.action.clone().unwrap_or_else(|| "notify".into());
+    if !crate::model::WATCH_ACTIONS.contains(&action.as_str()) {
+        return Err(ApiError::bad_request(format!("unknown action {action:?}"), "notify, hold or deploy"));
+    }
+    let watchable: Vec<String> = s.sched.backends.iter().filter(|b| b.watchable()).map(|b| b.name().to_string()).collect();
+    let backends = match req.backends.clone() {
+        Some(list) if !list.is_empty() => {
+            for b in &list {
+                if !watchable.contains(b) {
+                    return Err(ApiError::bad_request(format!("{b} can't be watched"), format!("cloud backends with a stock listing: {}", watchable.join(", "))));
+                }
+            }
+            list
+        }
+        _ => watchable.clone(),
+    };
+    if backends.is_empty() {
+        return Err(ApiError::bad_request("no backend here can be watched", "GPU watches need a RunPod or Lambda backend"));
+    }
+    let job = match (&action[..], req.job.clone()) {
+        ("deploy", Some(raw)) => Some(watch_job(&s, &sess, raw).await?),
+        ("deploy", None) => return Err(ApiError::bad_request("a deploy watch needs `job`", "the job request to run on the machine (as for POST /v1/jobs)")),
+        (_, Some(_)) => return Err(ApiError::bad_request("`job` is only for action deploy", "")),
+        _ => None,
+    };
+    let jr = job.as_ref().map(|j| &j.resources);
+    let want = crate::model::StockWant {
+        gpu_type: req.gpu_type.clone().filter(|t| !t.trim().is_empty()).or_else(|| jr.and_then(|r| r.gpu_type.clone())),
+        gpus: req.gpus.or(jr.map(|r| r.gpus)).unwrap_or(1),
+        cpus: req.cpus.or(jr.map(|r| r.cpus)).unwrap_or(0),
+        mem_gb: req.mem_gb.or(jr.map(|r| r.mem_mb.div_ceil(1024) as u32)).unwrap_or(0),
+        disk_gb: req.disk_gb.or(jr.map(|r| r.disk_mb.div_ceil(1024) as u32)).unwrap_or(0),
+        regions: req.regions.clone().or(jr.map(|r| r.regions.clone())).unwrap_or_default(),
+        max_usd_per_hour: req.max_usd_per_hour,
+        image: req.image.clone().or_else(|| job.as_ref().and_then(|j| j.spec.container.as_ref().map(|c| c.image.clone()))),
+    };
+    if want.gpus == 0 || want.gpus > 16 {
+        return Err(ApiError::bad_request("gpus must be 1-16", "GPUs on one machine"));
+    }
+    if let Some(r) = jr
+        && r.gpus != want.gpus
+    {
+        return Err(ApiError::bad_request(format!("the watch asks for {} GPUs and its job for {}", want.gpus, r.gpus), "leave the watch's gpus out to use the job's"));
+    }
+    if let Some(i) = &want.image
+        && !crate::model::valid_image_ref(i)
+    {
+        return Err(ApiError::bad_request(format!("invalid image {i:?}"), "registry/name:tag"));
+    }
+    if action != "notify" && want.max_usd_per_hour.is_none_or(|m| m <= 0.0) {
+        return Err(ApiError::bad_request(
+            "hold and deploy watches rent machines: set max_usd_per_hour",
+            "the most the machine may cost per hour; it bills from the moment it is rented",
+        ));
+    }
+    let dur = |v: &Option<String>, default: u64, max: u64, what: &str| -> ApiResult<u64> {
+        match v {
+            None => Ok(default),
+            Some(t) => match crate::model::parse_duration(t).map(|d| d.as_secs()) {
+                Some(secs) if secs > 0 && secs <= max => Ok(secs),
+                _ => Err(ApiError::bad_request(format!("invalid {what} {t:?}"), format!("e.g. \"30m\", \"2h\"; at most {}h", max / 3600))),
+            },
+        }
+    };
+    let hold_s = dur(&req.hold_for, if action == "deploy" { 1800 } else { 3600 }, 7 * 86_400, "hold_for")?;
+    let expires_s = dur(&req.expires, 7 * 86_400, 30 * 86_400, "expires")?;
+    let count = req.count.unwrap_or(1);
+    if count == 0 || count > 20 {
+        return Err(ApiError::bad_request("count must be 1-20", "machines to rent before the watch is done"));
+    }
+    let now = Utc::now();
+    let title = req.title.clone().filter(|t| !t.trim().is_empty()).unwrap_or_else(|| {
+        format!("{} x{}", want.gpu_type.clone().unwrap_or_else(|| "any GPU".into()), want.gpus)
+    });
+    let w = crate::model::Watch {
+        id: 0,
+        title: title.chars().take(120).collect(),
+        owner: sess.public_name(),
+        fingerprint: sess.fingerprint.clone(),
+        backends,
+        want,
+        action,
+        count,
+        left: count,
+        hold_s,
+        job,
+        state: "watching".into(),
+        created_at: now,
+        expires_at: now + chrono::Duration::seconds(expires_s as i64),
+        ended_at: None,
+        in_stock: false,
+        seen_count: 0,
+        sightings: Vec::new(),
+        rents: 0,
+        renting_on: None,
+        hold: None,
+        jobs: Vec::new(),
+        failures: 0,
+        note: None,
+    };
+    let id = s.sched.store.insert_watch(&w)?;
+    tracing::info!("watch {id} ({}) by {}: {}", w.action, w.owner, w.title);
+    s.sched.kick();
+    let w = s.sched.store.watch(id)?.ok_or_else(|| ApiError::not_found(format!("watch {id} vanished")))?;
+    Ok((StatusCode::CREATED, Json(watch_json(&s.tz, &w))).into_response())
+}
+
+#[derive(Deserialize)]
+struct WatchesQuery {
+    state: Option<String>,
+    limit: Option<u32>,
+}
+
+/// Owners and the dashboard see every watch; guests have none.
+async fn list_watches(State(s): State<AppState>, sess: Session, Query(q): Query<WatchesQuery>) -> ApiResult<Json<Value>> {
+    if sess.guest {
+        return Ok(Json(json!({"watches": []})));
+    }
+    let all = match q.state.as_deref().unwrap_or("live") {
+        "live" => false,
+        "all" => true,
+        other => return Err(ApiError::bad_request(format!("unknown state {other:?}"), "live or all")),
+    };
+    let rows = s.sched.store.watches(!all, q.limit.unwrap_or(50).min(500))?;
+    Ok(Json(json!({"watches": rows.iter().map(|w| watch_json(&s.tz, w)).collect::<Vec<_>>()})))
+}
+
+fn load_watch(s: &AppState, sess: &Session, id: i64) -> ApiResult<crate::model::Watch> {
+    match s.sched.store.watch(id)? {
+        Some(w) if !sess.guest => Ok(w),
+        _ => Err(ApiError::not_found(format!("watch {id} not found"))),
+    }
+}
+
+async fn get_watch(State(s): State<AppState>, sess: Session, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    Ok(Json(watch_json(&s.tz, &load_watch(&s, &sess, id)?)))
+}
+
+/// Cancelling is a safe action: the dashboard may do it too.
+async fn cancel_watch(State(s): State<AppState>, sess: Session, Path(id): Path<i64>) -> ApiResult<Json<Value>> {
+    sess.require_not_guest("cancel watches")?;
+    let w = load_watch(&s, &sess, id)?;
+    if !w.live() {
+        return Err(ApiError::bad_request(format!("watch {id} has already ended ({})", w.state), ""));
+    }
+    s.sched.cancel_watch(&w)?;
+    tracing::info!("watch {id} cancelled by {}", sess.public_name());
+    Ok(Json(watch_json(&s.tz, &load_watch(&s, &sess, id)?)))
+}
+
+#[derive(Deserialize)]
+struct WatchWaitQuery {
+    timeout: Option<u64>,
+    /// Return once seen_count is above this (default: its value now).
+    seen: Option<u32>,
+}
+
+/// Returns once the watched GPU is seen again (seen_count passes `seen`), or the watch changes
+/// state or hands a machine to a job, or after `timeout` seconds with `timed_out: true`.
+async fn wait_watch(
+    State(s): State<AppState>,
+    sess: Session,
+    Path(id): Path<i64>,
+    Query(q): Query<WatchWaitQuery>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let max = if headers.contains_key("cf-ray") { PROXIED_WAIT_SECS } else { 900 };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(q.timeout.unwrap_or(600).min(max));
+    let first = load_watch(&s, &sess, id)?;
+    let seen = q.seen.unwrap_or(first.seen_count);
+    loop {
+        let w = load_watch(&s, &sess, id)?;
+        let changed = w.seen_count > seen || w.state != first.state || w.jobs.len() != first.jobs.len();
+        if changed || tokio::time::Instant::now() >= deadline {
+            let mut v = watch_json(&s.tz, &w);
+            v["timed_out"] = (!changed).into();
+            return Ok(Json(v));
+        }
+        tokio::time::sleep_until(deadline.min(tokio::time::Instant::now() + Duration::from_secs(1))).await;
+    }
+}
+
+// ------------------------------------------------------------------ adopt
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AdoptReq {
+    backend: String,
+    instance_id: String,
+    title: String,
+    #[serde(default)]
+    description: String,
+    running_while: String,
+    log: Option<String>,
+    outputs: Option<String>,
+    exit_code_file: Option<String>,
+    terminate: Option<bool>,
+    time: Option<String>,
+    max_cost_usd: Option<f64>,
+}
+
+/// A job that follows a run on an instance launched outside compute.
+async fn adopt_job(State(s): State<AppState>, sess: Session, body: Result<Json<AdoptReq>, JsonRejection>) -> ApiResult<Response> {
+    sess.require_full()?;
+    sess.require_not_guest("adopt instances")?;
+    let Json(req) = body.map_err(json_err)?;
+    let title = req.title.trim().chars().take(80).collect::<String>();
+    if title.is_empty() {
+        return Err(ApiError::bad_request("`title` is empty", "what the run is"));
+    }
+    if req.running_while.trim().is_empty() || req.running_while.len() > 1000 {
+        return Err(ApiError::bad_request("`running_while` must be a shell command (1-1000 characters)", "e.g. \"pgrep -f train.py\": succeeds while the run goes on"));
+    }
+    let path_ok = |p: &Option<String>| p.as_deref().is_none_or(|p| (p.starts_with('/') || p == "~" || p.starts_with("~/")) && !p.contains('\n') && p.len() <= 500);
+    if !path_ok(&req.log) || !path_ok(&req.outputs) || !path_ok(&req.exit_code_file) {
+        return Err(ApiError::bad_request("log, outputs and exit_code_file must be absolute paths (or start with ~/)", ""));
+    }
+    if !req.instance_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || req.instance_id.is_empty() {
+        return Err(ApiError::bad_request(format!("invalid instance_id {:?}", req.instance_id), "the provider's instance or pod id"));
+    }
+    let Some(b) = s.sched.backend(&req.backend) else {
+        return Err(ApiError::bad_request(format!("unknown backend {:?}", req.backend), "GET /v1/backends"));
+    };
+    let time_s = match &req.time {
+        None => 30 * 86_400,
+        Some(t) => crate::model::parse_duration(t).map(|d| d.as_secs()).filter(|x| *x > 0).ok_or_else(|| ApiError::bad_request(format!("invalid time {t:?}"), "e.g. \"14h\""))?,
+    };
+    let spec = json!({
+        "running_while": req.running_while,
+        "log": req.log,
+        "outputs": req.outputs,
+        "exit_code_file": req.exit_code_file,
+        "terminate": req.terminate.unwrap_or(true),
+    });
+    let handle = b.adopt(&req.instance_id, &spec).await.map_err(|e| ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, "cannot_adopt", format!("{e:#}"), "check the instance id, that it runs, and that the coordinator's ssh key is on it"))?;
+    let offer = &handle["instance"]["offer"];
+    let rate = offer["usd_per_hour"].as_f64().unwrap_or(0.0);
+    let gpus = offer["gpus"].as_u64().unwrap_or(0) as u32;
+    let nj = NewJob {
+        array_id: None,
+        array_index: None,
+        title,
+        description: req.description.clone(),
+        command: format!("(adopted) running while: {}", req.running_while),
+        snapshot: String::new(),
+        resources: crate::model::Resources {
+            nodes: 1,
+            cpus: offer["cpus"].as_u64().unwrap_or(0) as u32,
+            mem_mb: offer["mem_gb"].as_u64().unwrap_or(0) * 1024,
+            gpus,
+            gpu_type: (gpus > 0).then(|| offer["gpu_type"].as_str().unwrap_or("").to_string()),
+            time_s,
+            disk_mb: 0,
+            no_time_limit: false,
+            regions: Vec::new(),
+        },
+        backends: Some(vec![req.backend.clone()]),
+        os: None,
+        env: Default::default(),
+        secrets: Vec::new(),
+        retries: 0,
+        priority: 0,
+        idempotency_key: None,
+        key_fingerprint: sess.fingerprint.clone(),
+        spec: crate::model::JobSpec { max_cost_usd: req.max_cost_usd, ..Default::default() },
+    };
+    let id = s.sched.store.insert_jobs_as(&[nj], Some(JobState::Running))?[0];
+    let now = Utc::now();
+    let name = handle["instance"]["name"].as_str().unwrap_or("").to_string();
+    s.sched.store.update_job_if(
+        id,
+        &[JobState::Running],
+        crate::store::JobUpdate {
+            backend: Some(Some(req.backend.clone())),
+            handle: Some(Some(handle.clone())),
+            started_at: Some(Some(now)),
+            last_seen: Some(Some(now)),
+            reason: Some(Some(format!("adopted {name} ({}) on {}", req.instance_id, req.backend))),
+            ..Default::default()
+        },
+    )?;
+    s.sched.store.cost_start(id, &req.backend, rate, now)?;
+    tracing::info!("job {id}: {} adopted {name} on {}", sess.public_name(), req.backend);
+    s.sched.kick();
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": id,
+            "state": "running",
+            "instance": name,
+            "gpu_type": offer["gpu_type"],
+            "gpus": gpus,
+            "usd_per_hour": rate,
+            "terminate_when_done": req.terminate.unwrap_or(true),
+        })),
+    )
+        .into_response())
 }

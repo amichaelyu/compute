@@ -41,6 +41,8 @@
 #   default_image = "..."       # for jobs without `container`
 #   regions = []
 #   authorized_keys = ["ssh-ed25519 AAAA... me"]  # also let these log in (not Modal)
+#   poll_ms = 2000              # RunPod/Lambda: least ms between stock polls while a job or GPU
+#                               # watch waits (default: as fast as the provider's rate limits allow)
 #   # Modal only (no price API): gpu_rates = {L40S = 1.95}, cpu_rate, mem_gb_rate, rates_date
 
 listen = "127.0.0.1:8765"   # COMPUTE_LISTEN overrides this (deploy sets the tailnet address)

@@ -1,6 +1,6 @@
 //! SQLite state: jobs, sessions, backend overrides and snapshot bookkeeping.
 
-use crate::model::{Job, JobSpec, JobState, NewJob, Resources};
+use crate::model::{Job, JobSpec, JobState, NewJob, Resources, Watch};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
@@ -147,6 +147,14 @@ CREATE TABLE IF NOT EXISTS reports (
   note TEXT
 );
 CREATE INDEX IF NOT EXISTS reports_state ON reports(state);
+CREATE TABLE IF NOT EXISTS watches (
+  id INTEGER PRIMARY KEY,
+  fingerprint TEXT NOT NULL,
+  state TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  data TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS watches_state ON watches(state);
 CREATE TABLE IF NOT EXISTS key_policies (
   fingerprint TEXT PRIMARY KEY,
   policy TEXT NOT NULL,
@@ -301,6 +309,11 @@ impl Store {
     }
 
     pub fn insert_jobs(&self, jobs: &[NewJob]) -> Result<Vec<i64>> {
+        self.insert_jobs_as(jobs, None)
+    }
+
+    /// Inserts jobs in `state` (None: waiting or queued, by their dependencies).
+    pub fn insert_jobs_as(&self, jobs: &[NewJob], state: Option<JobState>) -> Result<Vec<i64>> {
         let mut c = self.conn();
         let tx = c.transaction()?;
         let mut ids = Vec::with_capacity(jobs.len());
@@ -329,7 +342,7 @@ impl Store {
                     j.priority,
                     j.idempotency_key,
                     j.key_fingerprint,
-                    if j.spec.has_deps() { JobState::Waiting.as_str() } else { JobState::Queued.as_str() },
+                    state.unwrap_or(if j.spec.has_deps() { JobState::Waiting } else { JobState::Queued }).as_str(),
                     now,
                     serde_json::to_string(&j.spec)?,
                 ])?;
@@ -660,6 +673,53 @@ impl Store {
         tx.execute("UPDATE cancels SET by_name = ?1, by_key = 'dashboard' WHERE by_key LIKE 'cf:%'", params![display])?;
         tx.commit()?;
         Ok(rows.len())
+    }
+
+    /// Stores a new GPU watch and returns its id.
+    pub fn insert_watch(&self, w: &Watch) -> Result<i64> {
+        let c = self.conn();
+        c.execute(
+            "INSERT INTO watches(fingerprint, state, created_at, data) VALUES (?1, ?2, ?3, ?4)",
+            params![w.fingerprint, w.state, ts(w.created_at), serde_json::to_string(w)?],
+        )?;
+        Ok(c.last_insert_rowid())
+    }
+
+    fn watch_from(id: i64, data: &str) -> Result<Watch> {
+        let mut w: Watch = serde_json::from_str(data).with_context(|| format!("watch {id}"))?;
+        w.id = id;
+        Ok(w)
+    }
+
+    pub fn watch(&self, id: i64) -> Result<Option<Watch>> {
+        let c = self.conn();
+        let data: Option<String> = c.query_row("SELECT data FROM watches WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        data.map(|d| Self::watch_from(id, &d)).transpose()
+    }
+
+    /// Watches newest first: the live ones (watching, renting, holding), or all of them.
+    pub fn watches(&self, live_only: bool, limit: u32) -> Result<Vec<Watch>> {
+        let c = self.conn();
+        let mut st = c.prepare(
+            "SELECT id, data FROM watches WHERE (?1 = 0 OR state IN ('watching', 'renting', 'holding')) ORDER BY id DESC LIMIT ?2",
+        )?;
+        let rows: Vec<(i64, String)> = st.query_map(params![live_only as i32, limit], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        rows.iter().map(|(id, d)| Self::watch_from(*id, d)).collect()
+    }
+
+    /// Changes a watch under the store's lock (no other write can come between the read and
+    /// the write). Returns it as changed, or None if there is no such watch.
+    pub fn update_watch(&self, id: i64, f: impl FnOnce(&mut Watch)) -> Result<Option<Watch>> {
+        let c = self.conn();
+        let data: Option<String> = c.query_row("SELECT data FROM watches WHERE id = ?1", params![id], |r| r.get(0)).optional()?;
+        let Some(data) = data else { return Ok(None) };
+        let mut w = Self::watch_from(id, &data)?;
+        f(&mut w);
+        c.execute(
+            "UPDATE watches SET state = ?2, data = ?3 WHERE id = ?1",
+            params![id, w.state, serde_json::to_string(&w)?],
+        )?;
+        Ok(Some(w))
     }
 
     pub fn insert_report(&self, r: &NewReport) -> Result<(i64, DateTime<Utc>)> {

@@ -2,6 +2,7 @@ import { createRoot } from "react-dom/client";
 import "./styles.css";
 import { ApiError, type QueuedJob, getQueue, listBackends, listWorkingJobs, token, whoami } from "./api";
 import { Backends } from "./Backends";
+import { Fleet } from "./Fleet";
 import { JobList } from "./JobList";
 import { Spend } from "./Spend";
 import { JobPanel } from "./JobPanel";
@@ -70,6 +71,9 @@ function App() {
           <a href="#/" aria-current={route.view === "jobs" ? "page" : undefined}>
             Jobs
           </a>
+          <a href="#/fleet" aria-current={route.view === "fleet" ? "page" : undefined}>
+            Fleet
+          </a>
           <a href="#/backends" aria-current={route.view === "backends" ? "page" : undefined}>
             Backends
           </a>
@@ -95,7 +99,9 @@ function App() {
       </header>
       {offline && <p className="banner">Can't reach the daemon. Showing the last data received; retrying.</p>}
       <main className="main">
-        {route.view === "backends" ? (
+        {route.view === "fleet" ? (
+          <Fleet />
+        ) : route.view === "backends" ? (
           <Backends />
         ) : route.view === "users" ? (
           <Users />
@@ -109,7 +115,7 @@ function App() {
           </>
         )}
       </main>
-      {route.job !== null && <JobPanel id={route.job} now={now} />}
+      {route.job !== null && <JobPanel id={route.job} now={now} back={route.view === "fleet" ? "#/fleet" : "#/"} />}
     </div>
   );
 }

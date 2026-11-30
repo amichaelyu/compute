@@ -509,14 +509,15 @@ function TimeMeter({ job, now }: { job: Job; now: number }) {
   );
 }
 
-export function JobPanel({ id, now }: { id: number; now: number }) {
+/** `back`: where Close (and Escape) go, the view the panel was opened from. */
+export function JobPanel({ id, now, back = "#/" }: { id: number; now: number; back?: string }) {
   const { data: job, error, refresh } = usePoll(() => getJob(id), 3000, [id]);
-  const close = () => (location.hash = "#/");
+  const close = () => (location.hash = back);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && close();
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, []);
+  }, [back]);
   const heading = useRef<HTMLHeadingElement>(null);
   useEffect(() => heading.current?.focus(), [id]);
 

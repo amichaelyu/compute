@@ -542,6 +542,125 @@ impl From<&Resources> for ResourcesReq {
     }
 }
 
+/// What a GPU watch looks for on a cloud backend: one machine with this many GPUs.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+pub struct StockWant {
+    /// GPU type, matched case-insensitively as a substring of the provider's name for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gpu_type: Option<String>,
+    pub gpus: u32,
+    /// Least vCPUs, memory and disk on the machine (0: any).
+    #[serde(default)]
+    pub cpus: u32,
+    #[serde(default)]
+    pub mem_gb: u32,
+    #[serde(default)]
+    pub disk_gb: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub regions: Vec<String>,
+    /// The most the machine may cost per hour.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_usd_per_hour: Option<f64>,
+    /// The image a held machine is created with: RunPod runs it as the machine, so only jobs
+    /// with this image can take the machine there.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+}
+
+/// A machine a backend has in stock now for a watch.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct StockHit {
+    pub gpu_type: String,
+    pub gpus: u32,
+    pub usd_per_hour: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
+}
+
+/// One time a watched GPU came into stock.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Sighting {
+    pub at: DateTime<Utc>,
+    pub backend: String,
+    #[serde(flatten)]
+    pub hit: StockHit,
+    /// When it was no longer in stock.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_at: Option<DateTime<Utc>>,
+}
+
+/// A GPU watch: polls cloud backends for a GPU and, when it comes into stock, records it
+/// (`notify`), rents it and keeps it idle for a job to take (`hold`), or rents it and runs a
+/// job on it (`deploy`).
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Watch {
+    /// The row id (not stored in the JSON).
+    #[serde(skip)]
+    pub id: i64,
+    pub title: String,
+    pub owner: String,
+    pub fingerprint: String,
+    /// Backends watched, in order of preference.
+    pub backends: Vec<String>,
+    pub want: StockWant,
+    /// notify, hold or deploy.
+    pub action: String,
+    /// hold/deploy: machines to rent before the watch is done.
+    pub count: u32,
+    pub left: u32,
+    /// hold: how long a rented machine waits idle for a job before it is released.
+    pub hold_s: u64,
+    /// deploy: the job to run on each machine rented.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job: Option<NewJob>,
+    /// watching, renting, holding, done, expired, cancelled or failed.
+    pub state: String,
+    pub created_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub ended_at: Option<DateTime<Utc>>,
+    /// Whether the GPU is in stock as of the last poll.
+    #[serde(default)]
+    pub in_stock: bool,
+    #[serde(default)]
+    pub seen_count: u32,
+    #[serde(default)]
+    pub sightings: Vec<Sighting>,
+    /// Machines rented so far (numbers the cost records of holds).
+    #[serde(default)]
+    pub rents: u32,
+    /// Backend renting now (state renting) or holding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renting_on: Option<String>,
+    /// The machine held now (the backend's record of it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<serde_json::Value>,
+    /// Jobs that took (or were deployed onto) a machine this watch rented.
+    #[serde(default)]
+    pub jobs: Vec<i64>,
+    #[serde(default)]
+    pub failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+pub const WATCH_ACTIONS: &[&str] = &["notify", "hold", "deploy"];
+pub const WATCH_LIVE: &[&str] = &["watching", "renting", "holding"];
+
+impl Watch {
+    pub fn live(&self) -> bool {
+        WATCH_LIVE.contains(&self.state.as_str())
+    }
+    /// The cost record of rent number `seq` (negative: job ids are positive).
+    pub fn cost_id(&self, seq: u32) -> i64 {
+        -(self.id * 1000 + i64::from(seq % 1000))
+    }
+    /// The watch a hold's cost id belongs to.
+    pub fn of_cost_id(cost_id: i64) -> i64 {
+        -cost_id / 1000
+    }
+}
+
 /// A job as stored. One row per array task.
 #[derive(Clone, Debug)]
 pub struct Job {
@@ -577,7 +696,7 @@ pub struct Job {
 }
 
 /// Fields for inserting a new job.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct NewJob {
     pub array_id: Option<i64>,
     pub array_index: Option<u32>,
@@ -618,6 +737,42 @@ impl Job {
             idempotency_key: req.idempotency_key.clone(),
             key_fingerprint: String::new(),
             state: JobState::Queued,
+            backend: None,
+            handle: None,
+            reason: None,
+            est_start: None,
+            est_finish: None,
+            est_source: None,
+            exit_code: None,
+            created_at: Utc::now(),
+            started_at: None,
+            ended_at: None,
+            last_seen: None,
+            spec,
+        }
+    }
+
+    /// A job that is never stored: what renting a machine for something other than a job (a
+    /// GPU watch's hold) asks of a backend.
+    pub fn blank(id: i64, title: &str, key_fingerprint: &str, resources: Resources, spec: JobSpec) -> Job {
+        Job {
+            id,
+            array_id: None,
+            array_index: None,
+            title: title.to_string(),
+            description: String::new(),
+            command: String::new(),
+            snapshot: String::new(),
+            resources,
+            backends: None,
+            os: None,
+            env: BTreeMap::new(),
+            secrets: Vec::new(),
+            retries_left: 0,
+            priority: 0,
+            idempotency_key: None,
+            key_fingerprint: key_fingerprint.to_string(),
+            state: JobState::Staging,
             backend: None,
             handle: None,
             reason: None,

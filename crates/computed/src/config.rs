@@ -342,6 +342,10 @@ pub struct CloudConfig {
     /// coordinator's own. Ignored by Modal.
     #[serde(default)]
     pub authorized_keys: Vec<String>,
+    /// Least milliseconds between two capacity polls while a job or GPU watch waits for stock
+    /// (RunPod, Lambda). Unset: as fast as the provider's rate limits allow.
+    #[serde(default)]
+    pub poll_ms: Option<u64>,
     /// Modal environment and app name.
     #[serde(default)]
     pub environment: Option<String>,

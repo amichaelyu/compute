@@ -327,3 +327,64 @@ export interface QueuedJob {
 }
 export const getQueue = (name: string) =>
   api<{ jobs: QueuedJob[] }>(`/v1/backends/${encodeURIComponent(name)}/queue`).then((r) => r.jobs);
+
+/** A GPU coming into stock for a watch (and going again). */
+export interface Sighting {
+  at: string;
+  backend: string;
+  gpu_type: string;
+  gpus: number;
+  usd_per_hour: number;
+  region?: string | null;
+  gone_at: string | null;
+}
+
+/** A GPU watch: polls RunPod/Lambda for a GPU and notifies, holds or deploys when it's in stock. */
+export interface Watch {
+  id: number;
+  title: string;
+  state: "watching" | "renting" | "holding" | "done" | "expired" | "cancelled" | "failed";
+  action: "notify" | "hold" | "deploy";
+  backends: string[];
+  want: {
+    gpu_type?: string | null;
+    gpus: number;
+    cpus: number;
+    mem_gb: number;
+    disk_gb: number;
+    regions?: string[];
+    max_usd_per_hour?: number | null;
+    image?: string | null;
+  };
+  count: number;
+  left: number;
+  hold_for_s: number;
+  owner: string;
+  created_at: string;
+  expires_at: string;
+  ended_at: string | null;
+  in_stock: boolean;
+  seen_count: number;
+  /** Newest first. */
+  sightings: Sighting[];
+  renting_on: string | null;
+  hold?: {
+    backend: string;
+    instance: string;
+    gpu_type: string;
+    gpus: number;
+    region: string | null;
+    usd_per_hour: number;
+    since: string;
+    release_at: string;
+    reserved_for: number | null;
+  };
+  jobs: number[];
+  job?: { title: string; command: string; max_cost_usd: number | null };
+  note: string | null;
+}
+
+export const LIVE_WATCH = ["watching", "renting", "holding"];
+export const listWatches = (all = false) =>
+  api<{ watches: Watch[] }>(`/v1/watches${all ? "?state=all&limit=30" : ""}`).then((r) => r.watches);
+export const cancelWatch = (id: number) => api<Watch>(`/v1/watches/${id}/cancel`, { method: "POST" });
