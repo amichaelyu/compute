@@ -1689,8 +1689,9 @@ header > .skel,
   margin: 0;
   padding: 0.25rem 0.75rem 0.5rem 0;
   display: grid;
-  /* A card never stretches past a real card's proportions on a wide row. */
-  grid-template-columns: repeat(auto-fill, minmax(12.5rem, 16.5rem));
+  /* As many columns as fit at 12.5rem (a 16.5rem maximum here would size the count by it and
+     leave a two-card group in one column); the card itself stops at 16.5rem on a wide row. */
+  grid-template-columns: repeat(auto-fill, minmax(12.5rem, 1fr));
   gap: 1.6rem 1.6rem;
 }
 
@@ -1707,6 +1708,7 @@ header > .skel,
   --gold: #d4a94e;
   --heat: #ff8a2a;
   min-width: 0;
+  max-width: 16.5rem;
 }
 
 .gpu > a {
@@ -1720,22 +1722,20 @@ header > .skel,
   outline: none;
 }
 
-/* The WebGL card (gpu3d.ts) replaces the CSS one once it has drawn. */
+/* The WebGL card (gpu3d.ts). Its space is held, blank, while three.js loads; the CSS card
+   shows instead only where WebGL isn't available. */
 .gpu-canvas {
-  display: none;
+  display: block;
   width: 100%;
   aspect-ratio: 2.15;
 }
 
-.gpu-gl .gpu-canvas {
-  display: block;
-}
-
-.gpu-gl .gpu-stage {
+.gpu-css .gpu-canvas,
+.gpu:not(.gpu-css) .gpu-stage {
   display: none;
 }
 
-.gpu-stale.gpu-gl .gpu-canvas {
+.gpu-stale .gpu-canvas {
   filter: saturate(0.3) brightness(0.8);
 }
 
@@ -1887,7 +1887,7 @@ header > .skel,
 }
 
 /* Blower cards (workstation): one big fan at the far end, a fin grille before it. */
-.gpu-blower .gpu-grille {
+.gpu-kind-blower .gpu-grille {
   right: 34%;
 }
 
@@ -2514,6 +2514,9 @@ header > .skel,
   .gpu-rack {
     grid-template-columns: minmax(0, 1fr);
     gap: 1.4rem 1.1rem;
+  }
+  .gpu {
+    max-width: none;
   }
   .gpu-group {
     flex-basis: 100%;

@@ -91,13 +91,13 @@ function cooler(model: string | null): Cooler {
 
 type Gl = { update: (s: CardState) => void; stop: () => void };
 
-/** Draws the card photoreal in WebGL on `canvas` (three.js, loaded on first use). False until
- * it has, and for good where WebGL isn't available: the CSS card stays then. */
+/** Draws the card photoreal in WebGL on `canvas` (three.js, loaded on first use). True where
+ * WebGL isn't available (or three.js fails to load): the CSS card is drawn instead then. */
 function useGpu3d(canvas: React.RefObject<HTMLCanvasElement | null>, state: CardState): boolean {
   const gl = useRef<Gl | null>(null);
   const latest = useRef(state);
   latest.current = state;
-  const [ready, setReady] = useState(false);
+  const [fallback, setFallback] = useState(false);
   useEffect(() => {
     let alive = true;
     import("./gpu3d").then(
@@ -105,12 +105,12 @@ function useGpu3d(canvas: React.RefObject<HTMLCanvasElement | null>, state: Card
         if (!alive || !canvas.current) return;
         const color = getComputedStyle(canvas.current).getPropertyValue("--user").trim() || "#7ea2ee";
         const h = mod.mount(canvas.current, { ...latest.current, color });
-        if (h) {
-          gl.current = h;
-          setReady(true);
-        }
+        if (h) gl.current = h;
+        else setFallback(true);
       },
-      () => {},
+      () => {
+        if (alive) setFallback(true);
+      },
     );
     return () => {
       alive = false;
@@ -123,7 +123,7 @@ function useGpu3d(canvas: React.RefObject<HTMLCanvasElement | null>, state: Card
     const color = getComputedStyle(canvas.current).getPropertyValue("--user").trim() || "#7ea2ee";
     gl.current.update({ ...state, color });
   });
-  return ready;
+  return fallback;
 }
 
 function Fan({ big }: { big?: boolean }) {
@@ -172,7 +172,7 @@ function GpuBoard({ job, gpu, slot, hue }: { job: FleetJob; gpu: FleetGpu | null
   const state = staging ? " gpu-staging" : util === null ? " gpu-unread" : load < 0.05 ? " gpu-idle" : "";
   const canvas = useRef<HTMLCanvasElement | null>(null);
   const [hover, setHover] = useState(false);
-  const gl = useGpu3d(canvas, {
+  const css = useGpu3d(canvas, {
     kind,
     model: shortModel(job.gpu_type),
     load,
@@ -184,7 +184,7 @@ function GpuBoard({ job, gpu, slot, hue }: { job: FleetJob; gpu: FleetGpu | null
     phase: (job.id * 7 + slot * 13) % 40,
   });
   return (
-    <li className={`gpu gpu-${kind}${state}${stale ? " gpu-stale" : ""}${gl ? " gpu-gl" : ""}`} style={style}>
+    <li className={`gpu gpu-kind-${kind}${state}${stale ? " gpu-stale" : ""}${css ? " gpu-css" : ""}`} style={style}>
       <a
         href={jobHref(job.id)}
         aria-label={label}
