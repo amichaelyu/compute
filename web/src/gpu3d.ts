@@ -4,7 +4,6 @@
 // canvas, so a page of cards uses a single WebGL context. Loaded only with the Fleet view.
 
 import * as THREE from "three";
-import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
 import { RoundedBoxGeometry } from "three/examples/jsm/geometries/RoundedBoxGeometry.js";
 
 export type Cooler = "passive" | "blower" | "fans";
@@ -37,19 +36,41 @@ function shared(): THREE.WebGLRenderer | null {
   try {
     const r = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: "low-power" });
     r.toneMapping = THREE.AgXToneMapping;
-    r.toneMappingExposure = 1.15;
+    r.toneMappingExposure = 1.0;
     r.outputColorSpace = THREE.SRGBColorSpace;
     r.shadowMap.enabled = true;
     r.shadowMap.type = THREE.PCFShadowMap;
     r.setClearColor(0x000000, 0);
     const pmrem = new THREE.PMREMGenerator(r);
-    envMap = pmrem.fromScene(new RoomEnvironment(), 0.03).texture;
+    envMap = pmrem.fromScene(studio(), 0.02).texture;
     pmrem.dispose();
     renderer = r;
   } catch {
     renderer = null;
   }
   return renderer;
+}
+
+/** A product-photography studio for reflections: a dark sweep, a big softbox overhead, strip
+ * lights at both sides and a dim fill from the front. Metal mostly shows what it reflects, so
+ * this is what makes the shrouds read as anodised aluminium rather than plastic. */
+function studio(): THREE.Scene {
+  const scene = new THREE.Scene();
+  const room = new THREE.Mesh(new THREE.BoxGeometry(30, 16, 30), new THREE.MeshBasicMaterial({ color: 0x2a2d32, side: THREE.BackSide }));
+  scene.add(room);
+  const light = (w: number, h: number, intensity: number, pos: [number, number, number], look: [number, number, number], tint = 0xffffff) => {
+    const m = new THREE.Mesh(new THREE.PlaneGeometry(w, h), new THREE.MeshBasicMaterial({ color: new THREE.Color(tint).multiplyScalar(intensity), side: THREE.DoubleSide }));
+    m.position.set(...pos);
+    m.lookAt(...look);
+    scene.add(m);
+  };
+  light(14, 6, 6, [0, 7.5, 1], [0, 0, 0]); // key softbox overhead
+  light(2.2, 10, 9, [-11, 2, 3], [0, 0, 0]); // left strip
+  light(2.2, 10, 7, [11, 1.5, -2], [0, 0, 0], 0xdfe8ff); // right strip, a little cool
+  light(22, 12, 2.2, [2, 2, 14], [0, 0, 0]); // the white card behind the camera: front fill
+  light(6, 3, 5, [5, 5, 9], [0, 0, 0]); // a small high softbox for a specular kick
+  light(30, 3, 0.35, [0, -7.9, 0], [0, 10, 0]); // floor bounce
+  return scene;
 }
 
 export function webglAvailable(): boolean {
@@ -99,6 +120,34 @@ function brushed(): THREE.Texture {
   );
 }
 
+/** Brushed-metal surface: a normal map of fine horizontal grooves. */
+function brushedNormal(): THREE.Texture {
+  return canvasTexture(
+    "brushed-normal",
+    512,
+    512,
+    (c) => {
+      const img = c.createImageData(512, 512);
+      // Height: per-row noise, smeared along x; normal from its vertical slope.
+      const rowH = new Float32Array(512);
+      for (let y = 0; y < 512; y++) rowH[y] = Math.random();
+      for (let y = 0; y < 512; y++) {
+        const dy = (rowH[(y + 1) % 512]! - rowH[(y + 511) % 512]!) * 0.5;
+        for (let x = 0; x < 512; x++) {
+          const jitter = (Math.random() - 0.5) * 0.08;
+          const i = (y * 512 + x) * 4;
+          img.data[i] = 128 + jitter * 127;
+          img.data[i + 1] = 128 + (dy * 0.35 + jitter) * 127;
+          img.data[i + 2] = 255;
+          img.data[i + 3] = 255;
+        }
+      }
+      c.putImageData(img, 0, 0);
+    },
+    false,
+  );
+}
+
 /** The I/O bracket: steel with rows of vent slots and a display connector. */
 function bracketMap(): THREE.Texture {
   return canvasTexture("bracket", 128, 512, (c) => {
@@ -135,138 +184,156 @@ function badgeMap(model: string): THREE.Texture {
   });
 }
 
+// ---------------------------------------------------------------- designs
+
+/** What a GPU physically looks like, from reference photos and spec sheets (dimensions in
+ * millimetres; the scene's unit is 100 mm). */
+interface Design {
+  form: "pcie" | "module";
+  /** Length (bracket to tail), height, thickness. Modules: board width, depth, heatsink height. */
+  len: number;
+  hgt: number;
+  thick: number;
+  /** The big face: flat champagne gold (Ampere/Hopper data centre), glossy black (L40-series,
+   * workstation, Blackwell), silver frame (GeForce 40), gunmetal (GeForce 30), or the T4's. */
+  face: "gold" | "black" | "silver" | "gunmetal" | "t4";
+  /** Gold vertical ribbing along the top and bottom edges, next to a black band. */
+  ribs: boolean;
+  cooler: "passive" | "blower" | "fans" | "flow";
+  nvlink: number;
+  /** A connector cover on the edge band (sync/stereo, or the L40S's blank). */
+  covers: number;
+  power: "tail" | "top" | "none";
+  ports: number;
+  /** Module heatsink fin colour. */
+  sink?: number;
+  label: string;
+}
+
+const GOLD = 0xc2a978;
+
+/** The design for a model name as providers report it ("H100 SXM", "H100 (80 GB PCIe)",
+ * "RTX 6000 Ada", "A40", "RTX PRO 6000 Server Edition", "RTX 4090", ...). */
+export function designFor(model: string): Design {
+  const m = model.toUpperCase();
+  const has = (re: RegExp) => re.test(m);
+  const label = model.replace(/\s*\(.*\)\s*/, " ").trim();
+  // Server modules: a board under a tall heatsink.
+  if (has(/SXM|HGX|\bB[23]00\b|GH200|MI3\d\dX|OAM/)) {
+    const gold = has(/H100|H200|H800/);
+    const tall = has(/B[23]00/);
+    return {
+      form: "module",
+      len: has(/MI3/) ? 165 : 150,
+      hgt: has(/MI3/) ? 102 : 105,
+      thick: tall ? 120 : has(/V100/) ? 60 : 85,
+      face: gold ? "gold" : "silver",
+      ribs: false,
+      cooler: "passive",
+      nvlink: 0,
+      covers: 0,
+      power: "none",
+      ports: 0,
+      sink: gold ? GOLD : has(/B[23]00/) ? 0x6f747b : 0xb9bfc6,
+      label,
+    };
+  }
+  const pcie = (d: Partial<Design>): Design => ({
+    form: "pcie",
+    len: 267,
+    hgt: 111,
+    thick: 40,
+    face: "black",
+    ribs: true,
+    cooler: "blower",
+    nvlink: 0,
+    covers: 0,
+    power: "tail",
+    ports: 4,
+    label,
+    ...d,
+  });
+  if (has(/\bT4\b/)) return pcie({ len: 168, hgt: 69, thick: 20, face: "t4", ribs: false, cooler: "passive", power: "none", ports: 0 });
+  if (has(/\bL4\b|\bA2\b/)) return pcie({ len: 168, hgt: 69, thick: 20, face: "gold", ribs: false, cooler: "passive", power: "none", ports: 0 });
+  if (has(/\bA10G?\b/)) return pcie({ thick: 20, face: "gold", cooler: "passive", ports: 0 });
+  if (has(/H100|H200|H800|A100|A800|\bA30\b|V100/))
+    return pcie({ face: "gold", cooler: "passive", nvlink: has(/A30/) ? 1 : has(/V100/) ? 0 : 3, ports: 0 });
+  if (has(/\bA40\b/)) return pcie({ face: "gold", cooler: "passive", nvlink: 1, ports: 3 });
+  if (has(/\bL40S?\b|\bL20\b/)) return pcie({ face: "black", cooler: "passive", covers: 1, ports: 4 });
+  if (has(/PRO\s*\d+.*(SERVER|\bSE\b)/)) return pcie({ face: "black", cooler: "passive", covers: 1, ports: 4 });
+  // GeForce and the RTX PRO 6000 Workstation: open fans.
+  if (has(/PRO\s*6000/) && !has(/MAX-?Q/)) return pcie({ len: 304, hgt: 137, face: "black", ribs: false, cooler: "fans", power: "top" });
+  if (has(/RTX\s*50[789]0/)) return pcie({ len: 304, hgt: 137, face: "black", ribs: false, cooler: "fans", power: "top" });
+  if (has(/RTX\s*40[6-9]0/)) return pcie({ len: 304, hgt: 137, thick: 61, face: "silver", ribs: false, cooler: "flow", power: "top" });
+  if (has(/RTX\s*30[6-9]0/)) return pcie({ len: has(/3090/) ? 313 : 285, hgt: has(/3090/) ? 138 : 112, thick: has(/3090/) ? 54 : 40, face: "gunmetal", ribs: false, cooler: "flow", power: "top" });
+  // Workstation blowers: black, gold-ribbed edges, the fan at the tail.
+  if (has(/2000|4000\s*SFF|A2000/)) return pcie({ len: 168, hgt: 69, thick: 40 });
+  if (has(/PRO\s*4000|RTX\s*4000|A4000/)) return pcie({ len: 241, thick: 20 });
+  return pcie({ nvlink: has(/A6000|A5000|A4500/) ? 1 : 0, covers: has(/6000|5000/) && !has(/PRO/) ? 1 : 0 });
+}
+
 // ---------------------------------------------------------------- materials
 
-function materials() {
+/** Sand-blasted anodised metal: fine isotropic noise, for normals. */
+function blastedNormal(): THREE.Texture {
+  return canvasTexture(
+    "blasted",
+    256,
+    256,
+    (c) => {
+      const img = c.createImageData(256, 256);
+      for (let i = 0; i < img.data.length; i += 4) {
+        img.data[i] = 128 + (Math.random() - 0.5) * 22;
+        img.data[i + 1] = 128 + (Math.random() - 0.5) * 22;
+        img.data[i + 2] = 255;
+        img.data[i + 3] = 255;
+      }
+      c.putImageData(img, 0, 0);
+    },
+    false,
+  );
+}
+
+function materials(d: Design) {
   const grain = brushed();
   grain.wrapS = grain.wrapT = THREE.RepeatWrapping;
   grain.repeat.set(0.6, 0.6);
+  const grooves = brushedNormal();
+  grooves.wrapS = grooves.wrapT = THREE.RepeatWrapping;
+  grooves.repeat.set(0.8, 0.8);
+  const blast = blastedNormal();
+  blast.wrapS = blast.wrapT = THREE.RepeatWrapping;
+  blast.repeat.set(3, 3);
+  const face = {
+    gold: () => new THREE.MeshPhysicalMaterial({ color: GOLD, metalness: 1, roughness: 0.5, normalMap: blast, normalScale: new THREE.Vector2(0.25, 0.25) }),
+    black: () => new THREE.MeshPhysicalMaterial({ color: 0x0c0d0f, metalness: 0.2, roughness: 0.3, clearcoat: 0.9, clearcoatRoughness: 0.12 }),
+    silver: () =>
+      new THREE.MeshPhysicalMaterial({ color: 0xa9adb2, metalness: 1, roughness: 0.38, roughnessMap: grain, normalMap: grooves, normalScale: new THREE.Vector2(0.3, 0.3), anisotropy: 0.7 }),
+    gunmetal: () => new THREE.MeshPhysicalMaterial({ color: 0x3c4046, metalness: 1, roughness: 0.4, roughnessMap: grain, normalMap: grooves, anisotropy: 0.6 }),
+    t4: () => new THREE.MeshPhysicalMaterial({ color: 0x8e949b, metalness: 1, roughness: 0.42, roughnessMap: grain, anisotropy: 0.6 }),
+  }[d.face]();
   return {
-    shroud: new THREE.MeshPhysicalMaterial({
-      color: 0x30353d,
-      metalness: 0.9,
-      roughness: 0.42,
-      roughnessMap: grain,
-      anisotropy: 0.7,
-      clearcoat: 0.25,
-      clearcoatRoughness: 0.35,
-      envMapIntensity: 1.1,
-    }),
-    trim: new THREE.MeshPhysicalMaterial({ color: 0x8b929b, metalness: 1, roughness: 0.28, roughnessMap: grain, anisotropy: 0.8 }),
-    backplate: new THREE.MeshPhysicalMaterial({ color: 0x1d2025, metalness: 0.85, roughness: 0.5, roughnessMap: grain }),
-    fin: new THREE.MeshStandardMaterial({ color: 0x555a61, metalness: 0.9, roughness: 0.5 }),
-    well: new THREE.MeshStandardMaterial({ color: 0x07080a, metalness: 0.2, roughness: 0.9 }),
-    blade: new THREE.MeshPhysicalMaterial({ color: 0x1b1e23, metalness: 0.05, roughness: 0.45, clearcoat: 0.6, clearcoatRoughness: 0.2 }),
+    face,
+    band: new THREE.MeshPhysicalMaterial({ color: 0x0e0f11, metalness: 0.3, roughness: 0.45, clearcoat: 0.4 }),
+    rib: new THREE.MeshPhysicalMaterial({ color: GOLD, metalness: 1, roughness: 0.42, normalMap: blast, normalScale: new THREE.Vector2(0.2, 0.2) }),
+    cover: new THREE.MeshStandardMaterial({ color: 0x050607, metalness: 0.1, roughness: 0.75 }),
+    fin: new THREE.MeshStandardMaterial({ color: d.sink ?? 0x9aa0a7, metalness: 1, roughness: 0.38 }),
+    well: new THREE.MeshStandardMaterial({ color: 0x060708, metalness: 0.2, roughness: 0.9 }),
+    blade: new THREE.MeshPhysicalMaterial({ color: d.face === "silver" ? 0x16181b : 0x1b1e23, metalness: 0.05, roughness: 0.45, clearcoat: 0.6, clearcoatRoughness: 0.2 }),
     hub: new THREE.MeshPhysicalMaterial({ color: 0x23272d, metalness: 0.6, roughness: 0.3, clearcoat: 1 }),
-    bracket: new THREE.MeshStandardMaterial({ map: bracketMap(), metalness: 1, roughness: 0.3 }),
-    pcb: new THREE.MeshStandardMaterial({ color: 0x0c2a20, metalness: 0.1, roughness: 0.55 }),
-    gold: new THREE.MeshStandardMaterial({ color: 0xe7b85a, metalness: 1, roughness: 0.22 }),
-    heat: new THREE.MeshBasicMaterial({ color: 0xff7a1e, transparent: true, opacity: 0, blending: THREE.AdditiveBlending, depthWrite: false }),
-    led: new THREE.MeshStandardMaterial({ color: 0x111111, emissive: 0xffffff, emissiveIntensity: 2, roughness: 0.4 }),
-    glow: new THREE.MeshBasicMaterial({ transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, opacity: 0.5 }),
-    shadow: new THREE.ShadowMaterial({ opacity: 0.32 }),
+    bracket: new THREE.MeshStandardMaterial({ color: 0x8c8176, metalness: 1, roughness: 0.42 }),
+    port: new THREE.MeshStandardMaterial({ color: 0x0a0a0b, metalness: 0.4, roughness: 0.5 }),
+    pcb: new THREE.MeshStandardMaterial({ color: 0x10241c, metalness: 0.15, roughness: 0.55 }),
+    gold: new THREE.MeshStandardMaterial({ color: 0xe2b45a, metalness: 1, roughness: 0.22 }),
+    plastic: new THREE.MeshStandardMaterial({ color: 0x111214, metalness: 0, roughness: 0.6 }),
+    green: new THREE.MeshStandardMaterial({ color: 0x76b900, emissive: 0x2a4a00, metalness: 0.2, roughness: 0.4 }),
+    shadow: new THREE.ShadowMaterial({ opacity: 0.3 }),
   };
 }
 
 type Mats = ReturnType<typeof materials>;
 
-function glowTexture(): THREE.Texture {
-  return canvasTexture("glow", 256, 64, (c) => {
-    const g = c.createRadialGradient(128, 32, 0, 128, 32, 128);
-    g.addColorStop(0, "rgba(255,255,255,0.9)");
-    g.addColorStop(0.35, "rgba(255,255,255,0.25)");
-    g.addColorStop(1, "rgba(255,255,255,0)");
-    c.fillStyle = g;
-    c.fillRect(0, 0, 256, 64);
-  });
-}
-
-// ---------------------------------------------------------------- finishes
-
-/** The shroud's finish by family, as NVIDIA ships them: data-centre Hopper/Ampere cards in
- * champagne gold, A40/L40-series in black with gold trim, workstation cards in black with
- * silver, GeForce in gunmetal. */
-interface Finish {
-  shroud: number;
-  metalness: number;
-  roughness: number;
-  trim: number;
-  fin: number;
-}
-
-function finish(model: string): Finish {
-  const m = model.toUpperCase();
-  if (/\b(H100|H200|H800|A100|A800|A30|GH200|B200|B100)\b/.test(m))
-    return { shroud: 0xc9a45c, metalness: 1, roughness: 0.34, trim: 0x1c1d20, fin: 0x3a3c40 };
-  if (/\b(A40|L40S?|L20|A10|A16|A2|L4)\b/.test(m))
-    return { shroud: 0x17191c, metalness: 0.7, roughness: 0.42, trim: 0xc9a24f, fin: 0x45484d };
-  if (/RTX|QUADRO|A[456]000/.test(m) && !/GEFORCE|RTX\s*[2345]0[5-9]0/.test(m))
-    return { shroud: 0x16181b, metalness: 0.75, roughness: 0.4, trim: 0xa9afb7, fin: 0x4a4e54 };
-  return { shroud: 0x30353d, metalness: 0.9, roughness: 0.42, trim: 0x8b929b, fin: 0x555a61 };
-}
-
-// ---------------------------------------------------------------- the card model
-
-// Units: about a decimetre. A two-slot card, 2.67 long, 1.11 tall, 0.38 thick.
-const L = 2.67;
-const H = 1.11;
-const T = 0.38;
-
-function fan(m: Mats, r: number): { group: THREE.Group; rotor: THREE.Group } {
-  const group = new THREE.Group();
-  // The fan's well and a bevelled rim.
-  const well = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 0.06, 48, 1, true), m.well);
-  well.rotation.x = Math.PI / 2;
-  well.position.z = -0.03;
-  const back = new THREE.Mesh(new THREE.CircleGeometry(r, 48), m.well);
-  back.position.z = -0.06;
-  const rim = new THREE.Mesh(new THREE.TorusGeometry(r, 0.018, 12, 64), m.trim);
-  group.add(well, back, rim);
-  // Nine swept blades: thin curved panels pitched like a real fan's.
-  const rotor = new THREE.Group();
-  const shape = new THREE.Shape();
-  shape.moveTo(0, 0);
-  shape.quadraticCurveTo(r * 0.55, r * 0.12, r * 0.92, r * 0.05);
-  shape.quadraticCurveTo(r * 0.96, r * 0.24, r * 0.86, r * 0.36);
-  shape.quadraticCurveTo(r * 0.5, r * 0.34, 0, r * 0.16);
-  const bladeGeo = new THREE.ExtrudeGeometry(shape, { depth: 0.006, bevelEnabled: true, bevelThickness: 0.003, bevelSize: 0.003, bevelSegments: 2 });
-  for (let i = 0; i < 9; i++) {
-    const b = new THREE.Mesh(bladeGeo, m.blade);
-    const holder = new THREE.Group();
-    b.rotation.x = 0.35;
-    b.position.set(r * 0.08, 0, -0.02);
-    holder.add(b);
-    holder.rotation.z = (i / 9) * Math.PI * 2;
-    rotor.add(holder);
-  }
-  const hub = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.3, r * 0.32, 0.05, 40), m.hub);
-  hub.rotation.x = Math.PI / 2;
-  hub.position.z = -0.005;
-  rotor.add(hub);
-  group.add(rotor);
-  return { group, rotor };
-}
-
-/** A grille of aluminium fins with a heat source behind them. */
-function grille(m: Mats, w: number, h: number): { group: THREE.Group; heat: THREE.Mesh } {
-  const group = new THREE.Group();
-  const back = new THREE.Mesh(new THREE.PlaneGeometry(w, h), m.well);
-  back.position.z = -0.09;
-  const heat = new THREE.Mesh(new THREE.PlaneGeometry(w * 0.96, h * 0.9), m.heat);
-  heat.position.z = -0.085;
-  const pitch = 0.034;
-  const n = Math.floor(w / pitch);
-  const fins = new THREE.InstancedMesh(new THREE.BoxGeometry(0.005, h, 0.06), m.fin, n);
-  const tmp = new THREE.Object3D();
-  for (let i = 0; i < n; i++) {
-    tmp.position.set(-w / 2 + pitch / 2 + i * pitch, 0, -0.035);
-    tmp.updateMatrix();
-    fins.setMatrixAt(i, tmp.matrix);
-  }
-  fins.castShadow = false;
-  group.add(back, heat, fins);
-  return { group, heat };
-}
+// ---------------------------------------------------------------- parts
 
 function roundedRect(p: THREE.Path, x: number, y: number, w: number, h: number, r: number) {
   p.moveTo(x + r, y);
@@ -280,6 +347,78 @@ function roundedRect(p: THREE.Path, x: number, y: number, w: number, h: number, 
   p.quadraticCurveTo(x, y, x + r, y);
 }
 
+/** A row of thin boxes, as one instanced mesh. */
+function row(geo: THREE.BufferGeometry, mat: THREE.Material, n: number, at: (i: number, o: THREE.Object3D) => void): THREE.InstancedMesh {
+  const mesh = new THREE.InstancedMesh(geo, mat, n);
+  const o = new THREE.Object3D();
+  for (let i = 0; i < n; i++) {
+    o.position.set(0, 0, 0);
+    o.rotation.set(0, 0, 0);
+    at(i, o);
+    o.updateMatrix();
+    mesh.setMatrixAt(i, o.matrix);
+  }
+  return mesh;
+}
+
+/** An axial fan (open-air cards): nine swept blades in a well. */
+function axialFan(m: Mats, r: number): { group: THREE.Group; rotor: THREE.Group } {
+  const group = new THREE.Group();
+  const well = new THREE.Mesh(new THREE.CylinderGeometry(r, r, 0.08, 48, 1, true), m.well);
+  well.rotation.x = Math.PI / 2;
+  well.position.z = -0.04;
+  const back = new THREE.Mesh(new THREE.CircleGeometry(r, 48), m.well);
+  back.position.z = -0.08;
+  group.add(well, back);
+  const rotor = new THREE.Group();
+  const shape = new THREE.Shape();
+  shape.moveTo(0, 0);
+  shape.quadraticCurveTo(r * 0.55, r * 0.12, r * 0.93, r * 0.05);
+  shape.quadraticCurveTo(r * 0.97, r * 0.26, r * 0.86, r * 0.38);
+  shape.quadraticCurveTo(r * 0.5, r * 0.34, 0, r * 0.16);
+  const blade = new THREE.ExtrudeGeometry(shape, { depth: 0.006, bevelEnabled: true, bevelThickness: 0.003, bevelSize: 0.003, bevelSegments: 2 });
+  for (let i = 0; i < 9; i++) {
+    const b = new THREE.Mesh(blade, m.blade);
+    const holder = new THREE.Group();
+    b.rotation.x = 0.35;
+    b.position.set(r * 0.08, 0, -0.03);
+    holder.add(b);
+    holder.rotation.z = (i / 9) * Math.PI * 2;
+    rotor.add(holder);
+  }
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.3, r * 0.32, 0.05, 40), m.hub);
+  hub.rotation.x = Math.PI / 2;
+  hub.position.z = -0.01;
+  rotor.add(hub);
+  group.add(rotor);
+  return { group, rotor };
+}
+
+/** A blower impeller seen through its intake: many short curved vanes around a hub. */
+function blowerFan(m: Mats, r: number): { group: THREE.Group; rotor: THREE.Group } {
+  const group = new THREE.Group();
+  const back = new THREE.Mesh(new THREE.CircleGeometry(r, 48), m.well);
+  back.position.z = -0.07;
+  group.add(back);
+  const rotor = new THREE.Group();
+  const vane = new THREE.BoxGeometry(r * 0.34, 0.012, 0.06);
+  rotor.add(
+    row(vane, m.blade, 28, (i, o) => {
+      const a = (i / 28) * Math.PI * 2;
+      o.position.set(Math.cos(a) * r * 0.7, Math.sin(a) * r * 0.7, -0.035);
+      o.rotation.z = a + 0.5;
+    }),
+  );
+  const hub = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.48, r * 0.5, 0.04, 40), m.hub);
+  hub.rotation.x = Math.PI / 2;
+  hub.position.z = -0.02;
+  rotor.add(hub);
+  group.add(rotor);
+  return { group, rotor };
+}
+
+// ---------------------------------------------------------------- the card model
+
 export interface Card {
   scene: THREE.Scene;
   camera: THREE.PerspectiveCamera;
@@ -288,22 +427,202 @@ export interface Card {
   dispose: () => void;
 }
 
+/** A PCIe card in the x-y plane: face towards +z, bracket at -x, top edge at +y. */
+function pcieCard(d: Design, m: Mats, rotors: THREE.Group[], hot: THREE.Material[]): THREE.Group {
+  const g = new THREE.Group();
+  const L = d.len / 100;
+  const H = d.hgt / 100;
+  const T = d.thick / 100;
+  const r = Math.min(0.03, T * 0.12);
+
+  // The body. Ribbed cards: a gold face over a black core, so the edges can show the band and
+  // the ribs; others: one slab in the face finish.
+  const body = new THREE.Mesh(new RoundedBoxGeometry(L, H, T, 4, r), d.ribs ? m.band : m.face);
+  body.castShadow = true;
+  g.add(body);
+
+  // Openings in the face: fans, or the blower's intake at the tail.
+  const holes: [number, number, number][] = [];
+  if (d.cooler === "fans") holes.push([-L * 0.3, 0, H * 0.4], [L * 0.3, 0, H * 0.4]);
+  if (d.cooler === "flow") holes.push([-L * 0.24, 0, H * 0.4]);
+  if (d.cooler === "blower") holes.push([L / 2 - H * 0.42, H * 0.02, H * 0.3]);
+  const plate = new THREE.Shape();
+  roundedRect(plate, -L / 2 + 0.004, -H / 2 + 0.004, L - 0.008, H - 0.008, r);
+  for (const [x, y, rad] of holes) {
+    const p = new THREE.Path();
+    p.absarc(x, y, rad, 0, Math.PI * 2, true);
+    plate.holes.push(p);
+  }
+  if (d.cooler === "flow") {
+    // GeForce 40/30 flow-through: an open fin window at the tail.
+    const p = new THREE.Path();
+    roundedRect(p, L * 0.08, -H * 0.36, L * 0.34, H * 0.72, 0.03);
+    plate.holes.push(p);
+  }
+  const faceMesh = new THREE.Mesh(
+    new THREE.ExtrudeGeometry(plate, { depth: 0.012, bevelEnabled: true, bevelThickness: 0.006, bevelSize: 0.006, bevelSegments: 3, curveSegments: 48 }),
+    m.face,
+  );
+  faceMesh.position.z = T / 2 - 0.006;
+  faceMesh.castShadow = true;
+  g.add(faceMesh);
+  const fz = T / 2 + 0.012;
+  for (const [x, y, rad] of holes) {
+    const f = d.cooler === "blower" ? blowerFan(m, rad) : axialFan(m, rad);
+    f.group.position.set(x, y, fz - 0.012);
+    g.add(f.group);
+    rotors.push(f.rotor);
+  }
+  if (d.cooler === "flow") {
+    const fins = row(new THREE.BoxGeometry(0.004, H * 0.72, 0.1), m.fin, Math.floor((L * 0.34) / 0.026), (i, o) => o.position.set(L * 0.08 + 0.013 + i * 0.026, 0, T / 2 - 0.05));
+    g.add(fins);
+    hot.push(m.fin);
+  }
+  if (d.face === "t4") {
+    // T4: two green bars and grooves across the middle of the face.
+    for (const y of [H * 0.27, -H * 0.27]) {
+      const bar = new THREE.Mesh(new THREE.BoxGeometry(L * 0.62, H * 0.07, 0.008), m.green);
+      bar.position.set(L * 0.05, y, fz);
+      g.add(bar);
+    }
+    g.add(row(new THREE.BoxGeometry(L * 0.6, 0.006, 0.004), m.band, 10, (i, o) => o.position.set(L * 0.05, -H * 0.2 + i * H * 0.045, fz)));
+  }
+
+  // Edges: a black band beside the face, then gold vertical ribs to the back (top and bottom).
+  if (d.ribs) {
+    const band = T * 0.36;
+    const ribW = 0.012;
+    const pitch = 0.03;
+    const ribs = Math.floor((L - 0.08) / pitch);
+    const ribGeo = new THREE.BoxGeometry(ribW, 0.012, T - band - 0.01);
+    for (const side of [1, -1]) {
+      const strip = new THREE.Mesh(new THREE.BoxGeometry(L - 0.04, 0.004, T - band), m.rib);
+      strip.position.set(0, side * (H / 2 + 0.001), -band / 2);
+      g.add(strip);
+      g.add(
+        row(ribGeo, m.rib, ribs, (i, o) => o.position.set(-L / 2 + 0.04 + pitch / 2 + i * pitch, side * (H / 2 + 0.006), -band / 2)),
+      );
+    }
+    hot.push(m.rib);
+    // Connector covers on the top band: NVLink fingers or sync/stereo.
+    const n = d.nvlink + d.covers;
+    for (let i = 0; i < n; i++) {
+      const w = d.nvlink ? Math.min(0.62, (L * 0.62) / n - 0.06) : 0.42;
+      const cover = new THREE.Mesh(new THREE.BoxGeometry(w, 0.01, band * 0.62), m.cover);
+      cover.position.set(-L / 2 + 0.34 + w / 2 + i * (w + 0.07), H / 2 + 0.004, T / 2 - band / 2);
+      g.add(cover);
+    }
+    // The model name on the band, at the bracket end.
+    const label = new THREE.Mesh(new THREE.PlaneGeometry(0.6, 0.075), new THREE.MeshBasicMaterial({ map: badgeMap(d.label), transparent: true, opacity: 0.75 }));
+    label.rotation.x = -Math.PI / 2;
+    label.position.set(-L / 2 + 0.38, H / 2 + 0.0105, T / 2 - band / 2);
+    label.scale.set(0.5, 0.5, 1);
+    g.add(label);
+  }
+
+  // The tail end: open fins for straight-through airflow (passive and blower cards).
+  if (d.cooler === "passive" || d.cooler === "blower") {
+    const end = new THREE.Mesh(new THREE.PlaneGeometry(T * 0.86, H * 0.86), m.well);
+    end.rotation.y = Math.PI / 2;
+    end.position.set(L / 2 + 0.001, 0, 0);
+    g.add(end);
+    const n = Math.floor((H * 0.84) / 0.022);
+    g.add(row(new THREE.BoxGeometry(0.02, 0.004, T * 0.84), m.fin, n, (i, o) => o.position.set(L / 2 - 0.006, -H * 0.42 + 0.011 + i * 0.022, 0)));
+    hot.push(m.fin);
+    if (d.power === "tail") {
+      const plug = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.08, 0.2), m.plastic);
+      plug.position.set(L / 2 + 0.012, H * 0.3, -T * 0.1);
+      g.add(plug);
+    }
+  }
+  if (d.power === "top") {
+    const plug = new THREE.Mesh(new THREE.BoxGeometry(0.2, 0.04, 0.1), m.plastic);
+    plug.position.set(L * 0.12, H / 2 + 0.02, 0);
+    g.add(plug);
+  }
+
+  // Bracket: a steel plate past the bracket end, taller than the card, with its top tab.
+  const bh = H + 0.14;
+  const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.012, bh, Math.max(T, 0.2) + 0.02), m.bracket);
+  bracket.position.set(-L / 2 - 0.012, -0.04, 0);
+  bracket.castShadow = true;
+  const tab = new THREE.Mesh(new THREE.BoxGeometry(0.11, 0.012, Math.max(T, 0.2) + 0.02), m.bracket);
+  tab.position.set(-L / 2 - 0.07, H / 2 + 0.024, 0);
+  g.add(bracket, tab);
+  // Its outside: display ports, else vent holes.
+  for (let i = 0; i < d.ports; i++) {
+    const p = new THREE.Mesh(new THREE.BoxGeometry(0.004, 0.11, 0.06), m.port);
+    p.position.set(-L / 2 - 0.02, H / 2 - 0.12 - i * 0.15, T / 2 - 0.06);
+    g.add(p);
+  }
+
+  // The PCB edge and the gold fingers below the card.
+  const pcbLen = Math.min(L * 0.6, 1.4);
+  const pcb = new THREE.Mesh(new THREE.BoxGeometry(pcbLen, 0.08, 0.016), m.pcb);
+  pcb.position.set(-L / 2 + 0.12 + pcbLen / 2, -H / 2 - 0.02, -T * 0.3);
+  g.add(pcb);
+  g.add(
+    row(new THREE.BoxGeometry(0.008, 0.075, 0.018), m.gold, 82, (i, o) =>
+      o.position.set(-L / 2 + 0.135 + i * 0.01 + (i > 10 ? 0.02 : 0), -H / 2 - 0.045, -T * 0.3),
+    ),
+  );
+  return g;
+}
+
+/** A server module (SXM, OAM): a board lying flat under a tall finned heatsink. */
+function moduleCard(d: Design, m: Mats, hot: THREE.Material[]): THREE.Group {
+  const g = new THREE.Group();
+  const W = d.len / 100;
+  const D = d.hgt / 100;
+  const S = d.thick / 100;
+  const board = new THREE.Mesh(new RoundedBoxGeometry(W + 0.12, 0.03, D + 0.1, 2, 0.01), m.pcb);
+  board.position.y = -S / 2 - 0.015;
+  board.castShadow = true;
+  g.add(board);
+  // Components around the heatsink's foot: VRM chokes along the front edge.
+  g.add(
+    row(new THREE.BoxGeometry(0.05, 0.035, 0.05), m.plastic, 14, (i, o) => o.position.set(-W / 2 + 0.06 + i * ((W - 0.12) / 13), -S / 2 + 0.017, D / 2 + 0.02)),
+  );
+  // The heatsink: a base, then fins along the airflow (front to back), with a top plate.
+  const base = new THREE.Mesh(new THREE.BoxGeometry(W, 0.06, D), m.fin);
+  base.position.y = -S / 2 + 0.03;
+  base.castShadow = true;
+  g.add(base);
+  // A dark core so the gaps between the fins read as gaps.
+  const core = new THREE.Mesh(new THREE.BoxGeometry(W - 0.03, S - 0.09, D - 0.03), m.well);
+  core.position.y = 0.01;
+  g.add(core);
+  const pitch = 0.03;
+  const n = Math.floor(W / pitch);
+  g.add(row(new THREE.BoxGeometry(0.005, S - 0.08, D), m.fin, n, (i, o) => o.position.set(-W / 2 + pitch / 2 + i * pitch, 0.01, 0)));
+  // End plates closing the fin stack on both sides.
+  for (const x of [-W / 2, W / 2]) {
+    const plate = new THREE.Mesh(new THREE.BoxGeometry(0.012, S - 0.08, D), m.fin);
+    plate.position.set(x, 0.01, 0);
+    g.add(plate);
+  }
+  const top = new THREE.Mesh(new RoundedBoxGeometry(W, 0.025, D, 2, 0.008), m.face);
+  top.position.y = S / 2 - 0.0125;
+  top.castShadow = true;
+  g.add(top);
+  const label = new THREE.Mesh(new THREE.PlaneGeometry(0.8, 0.1), new THREE.MeshBasicMaterial({ map: badgeMap(d.label), transparent: true, opacity: 0.7 }));
+  label.rotation.x = -Math.PI / 2;
+  label.position.set(-W / 2 + 0.5, S / 2 + 0.001, D / 2 - 0.12);
+  label.scale.set(0.6, 0.6, 1);
+  g.add(label);
+  hot.push(m.fin);
+  return g;
+}
+
 export function buildCard(initial: CardState): Card {
-  const m = materials();
-  const f = finish(initial.model);
-  m.shroud.color.setHex(f.shroud);
-  m.shroud.metalness = f.metalness;
-  m.shroud.roughness = f.roughness;
-  m.trim.color.setHex(f.trim);
-  m.fin.color.setHex(f.fin);
+  const d = designFor(initial.model);
+  const m = materials(d);
   const scene = new THREE.Scene();
   scene.environment = envMap;
   const camera = new THREE.PerspectiveCamera(24, 2.15, 0.1, 50);
-  camera.position.set(0.15, 0.8, 4.3);
-  camera.lookAt(0.2, -0.16, 0);
 
-  // A key light from the upper left for crisp highlights and the shadow; the room does the rest.
-  const key = new THREE.DirectionalLight(0xffffff, 1.6);
+  // A key light from the upper left for crisp highlights and the shadow; the studio does the rest.
+  const key = new THREE.DirectionalLight(0xffffff, 1.5);
   key.position.set(-3, 5, 4);
   key.castShadow = true;
   key.shadow.mapSize.set(1024, 1024);
@@ -313,160 +632,75 @@ export function buildCard(initial: CardState): Card {
   key.shadow.camera.top = 3;
   key.shadow.camera.bottom = -3;
   scene.add(key);
-  const rim = new THREE.DirectionalLight(0xbfd4ff, 0.8);
+  const rim = new THREE.DirectionalLight(0xdfe8ff, 0.7);
   rim.position.set(4, 1.5, -3);
   scene.add(rim);
 
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(12, 12), m.shadow);
-  floor.rotation.x = -Math.PI / 2;
-  floor.position.y = -H / 2 - 0.2;
-  floor.receiveShadow = true;
-  scene.add(floor);
-
+  const rotors: THREE.Group[] = [];
+  const hot: THREE.Material[] = [];
   const card = new THREE.Group();
+  const model = d.form === "module" ? moduleCard(d, m, hot) : pcieCard(d, m, rotors, hot);
+  card.add(model);
   scene.add(card);
 
-  const kind = initial.kind;
-  // Where the cooler shows through the shroud: fan openings and the fin grille.
-  const fans: [number, number][] = kind === "fans" ? [[-0.55, 0.4], [0.62, 0.4]] : kind === "blower" ? [[0.86, 0.36]] : [];
-  const grill: [number, number] | null = kind === "fans" ? null : kind === "blower" ? [-0.34, 1.5] : [0.08, 2.3];
-  const GH = 0.74;
+  // Frame it: the floor just under it, the camera far enough back that it fills the view.
+  const box = new THREE.Box3().setFromObject(model);
+  const size = box.getSize(new THREE.Vector3());
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(14, 14), m.shadow);
+  floor.rotation.x = -Math.PI / 2;
+  floor.position.y = box.min.y - 0.06;
+  floor.receiveShadow = true;
+  scene.add(floor);
+  // Fit its width and its height (with what shows of its depth) in the frame.
+  const vfov = THREE.MathUtils.degToRad(24);
+  const hfov = 2 * Math.atan(Math.tan(vfov / 2) * 2.15);
+  const fitW = (size.x * 0.5 + size.z * 0.25) / Math.tan(hfov / 2);
+  const fitH = (size.y * 0.5 + size.z * 0.45) / Math.tan(vfov / 2);
+  const dist = d.form === "module" ? Math.max(fitW, fitH) * 1.08 + size.z * 0.25 : Math.max(fitW, fitH) * 1.1 + 0.3;
+  // From above and in front, as in a product shot: the face, the top edge and the tail.
+  const elev = THREE.MathUtils.degToRad(d.form === "module" ? 32 : 34);
+  camera.position.set(dist * 0.08, Math.sin(elev) * dist, Math.cos(elev) * dist);
+  camera.lookAt(0.04, (box.min.y + box.max.y) / 2 - 0.04, 0);
 
-  // Shroud: a bevelled face plate with those openings cut out, over a body set back behind it.
-  const sx = 0.06;
-  const outline = new THREE.Shape();
-  roundedRect(outline, -(L - 0.12) / 2, -H / 2, L - 0.12, H, 0.07);
-  for (const [x, r] of fans) {
-    const p = new THREE.Path();
-    p.absarc(x - sx, 0.01, r + 0.012, 0, Math.PI * 2, true);
-    outline.holes.push(p);
-  }
-  if (grill) {
-    const p = new THREE.Path();
-    roundedRect(p, grill[0] - sx - grill[1] / 2, 0.02 - GH / 2, grill[1], GH, 0.035);
-    outline.holes.push(p);
-  }
-  const plateGeo = new THREE.ExtrudeGeometry(outline, {
-    depth: 0.04,
-    bevelEnabled: true,
-    bevelThickness: 0.014,
-    bevelSize: 0.014,
-    bevelSegments: 4,
-    curveSegments: 40,
-  });
-  const shroud = new THREE.Mesh(plateGeo, m.shroud);
-  shroud.position.set(sx, 0, T * 0.31 - 0.04 - 0.014);
-  shroud.castShadow = true;
-  const body = new THREE.Mesh(new RoundedBoxGeometry(L - 0.12, H - 0.01, T * 0.62 - 0.08, 4, 0.05), m.shroud);
-  body.position.set(sx, 0, -0.06);
-  body.castShadow = true;
-  card.add(body);
-  const backplate = new THREE.Mesh(new RoundedBoxGeometry(L - 0.12, H * 0.98, 0.04, 3, 0.015), m.backplate);
-  backplate.position.set(0.06, 0, -T * 0.42);
-  backplate.castShadow = true;
-  card.add(shroud, backplate);
-  const face = T * 0.31 - 0.002;
-
-  // Trim lines: a thin bright bevel strip along the bottom of the face.
-  const trim = new THREE.Mesh(new THREE.BoxGeometry(L - 0.4, 0.018, 0.01), m.trim);
-  trim.position.set(0.12, -H / 2 + 0.12, face);
-  card.add(trim);
-
-  // Light strip along the top of the face, with a soft glow over it.
-  const led = new THREE.Mesh(new THREE.BoxGeometry(L - 0.5, 0.028, 0.012), m.led);
-  led.position.set(0.1, H / 2 - 0.08, face + 0.004);
-  const glowMat = m.glow;
-  glowMat.map = glowTexture();
-  const glow = new THREE.Mesh(new THREE.PlaneGeometry(L - 0.2, 0.32), glowMat);
-  glow.position.set(0.1, H / 2 - 0.08, face + 0.02);
-  card.add(led, glow);
-
-  // The cooler behind the openings.
-  const rotors: THREE.Group[] = [];
-  let heat: THREE.Mesh | null = null;
-  for (const [x, r] of fans) {
-    const f = fan(m, r);
-    f.group.position.set(x, 0.01, face);
-    card.add(f.group);
-    rotors.push(f.rotor);
-  }
-  if (grill) {
-    const g = grille(m, grill[1], GH);
-    g.group.position.set(grill[0], 0.02, face);
-    card.add(g.group);
-    heat = g.heat;
-  }
-
-  // The model, stamped bottom left.
-  const badge = new THREE.Mesh(
-    new THREE.PlaneGeometry(1.4, 0.175),
-    new THREE.MeshStandardMaterial({ map: badgeMap(initial.model), transparent: true, metalness: 0.6, roughness: 0.35 }),
-  );
-  badge.position.set(-0.47, -H / 2 + 0.06, face + 0.002);
-  badge.scale.set(0.62, 0.62, 1);
-  card.add(badge);
-
-  // The I/O bracket at the left end, the PCB edge with gold fingers below.
-  const bracket = new THREE.Mesh(new THREE.BoxGeometry(0.06, H * 1.12, T * 0.9), m.bracket);
-  bracket.position.set(-L / 2 + 0.03, 0.02, -0.02);
-  bracket.castShadow = true;
-  card.add(bracket);
-  const pcb = new THREE.Mesh(new THREE.BoxGeometry(L - 0.25, 0.16, 0.02), m.pcb);
-  pcb.position.set(0.05, -H / 2 - 0.05, -T * 0.25);
-  card.add(pcb);
-  const fingers = new THREE.InstancedMesh(new THREE.BoxGeometry(0.018, 0.085, 0.022), m.gold, 46);
-  const tmp = new THREE.Object3D();
-  for (let i = 0; i < 46; i++) {
-    tmp.position.set(-0.75 + i * 0.026 + (i > 10 ? 0.04 : 0), -H / 2 - 0.09, -T * 0.25);
-    tmp.updateMatrix();
-    fingers.setMatrixAt(i, tmp.matrix);
-  }
-  card.add(fingers);
-
-  // A ghost (staging): wireframe-ish, translucent.
-  const ghostables: THREE.Material[] = [m.shroud, m.backplate, m.trim, m.fin, m.blade, m.hub, m.bracket, m.pcb, m.gold, m.well];
-
+  const ghostables = Object.values(m).filter((x) => x !== m.shadow);
   let s = initial;
   let tilt = 0;
   let angle = 0;
-  const color = new THREE.Color();
+  const heat = new THREE.Color();
 
   function update(next: CardState) {
     s = next;
-    color.set(next.color);
-    m.led.emissive.copy(color);
-    m.led.emissiveIntensity = 1.2 + next.load * 2.2;
-    m.glow.color.copy(color);
-    m.glow.opacity = 0.18 + next.load * 0.42;
-    m.hub.emissive = color.clone().multiplyScalar(0.25);
-    m.heat.opacity = Math.min(1, next.load * 1.1);
-    // Hot fins: the heatsink glows from within as the load rises.
-    m.fin.emissive.setHSL(0.045 + next.load * 0.015, 1, 0.32);
-    m.fin.emissiveIntensity = next.ghost ? 0 : next.load * next.load * 0.75;
-    m.heat.color.setHSL(0.07 - next.load * 0.03, 1, 0.42 + next.load * 0.16);
+    // Hot metal: the fins (and ribs) glow from within as the load rises.
+    heat.setHSL(0.045 + next.load * 0.015, 1, 0.32);
+    for (const mat of hot) {
+      const std = mat as THREE.MeshStandardMaterial;
+      std.emissive.copy(heat);
+      const k = mat === m.rib ? 0.22 : d.form === "module" ? 0.18 : 0.75;
+      std.emissiveIntensity = next.ghost ? 0 : next.load * next.load * k;
+    }
     for (const mat of ghostables) {
       mat.transparent = next.ghost;
       mat.opacity = next.ghost ? 0.22 : 1;
       mat.needsUpdate = true;
     }
-    m.shadow.opacity = next.ghost ? 0.08 : 0.32;
+    m.shadow.opacity = next.ghost ? 0.08 : 0.3;
   }
   update(initial);
 
   function tick(dt: number, t: number) {
-    // Fans: up to ~5 turns a second flat out; stopped when idle.
     const speed = s.idle || s.ghost ? 0 : 0.6 + s.spin * 30;
     angle -= speed * dt;
     for (const r of rotors) r.rotation.z = angle;
-    // Heat shimmer: the glow breathes slightly with load.
-    if (heat) heat.scale.y = 1 + Math.sin(t * 3.1) * 0.015 * s.load;
-    // A slow sway; pointing at the card squares it up.
     const target = s.hover ? 1 : 0;
     tilt += (target - tilt) * Math.min(1, dt * 6);
-    const sway = Math.sin(t * 0.55 + s.phase) * 0.09 * (1 - tilt);
-    card.rotation.y = -0.42 * (1 - tilt) + sway - 0.08 * tilt;
-    card.rotation.x = 0.12 * (1 - tilt) + Math.sin(t * 0.4 + s.phase) * 0.02 * (1 - tilt);
-    card.position.y = 0.05 * tilt;
+    const sway = Math.sin(t * 0.55 + s.phase) * 0.08 * (1 - tilt);
+    if (d.form === "module") {
+      card.rotation.y = -0.5 + sway + 0.25 * tilt;
+    } else {
+      card.rotation.y = -0.36 * (1 - tilt) + sway - 0.08 * tilt;
+      card.rotation.x = Math.sin(t * 0.4 + s.phase) * 0.02 * (1 - tilt);
+    }
+    card.position.y = 0.04 * tilt;
   }
 
   function dispose() {
