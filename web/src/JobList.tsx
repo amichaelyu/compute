@@ -71,20 +71,20 @@ function Row({ j, now, task }: { j: JobRow; now: number; task?: boolean }) {
         <span className="row-id">{j.id}</span>
         <span className="row-title">{task ? `Task ${j.array_index}` : j.title}</span>
       </span>
-      <State state={j.state} />
       <span className="row-backend">{j.backend ?? "not placed"}</span>
-      <span className="row-cost" title={j.usd_per_hour !== undefined ? `$${j.usd_per_hour.toFixed(2)}/h` : undefined}>
-        {cost}
-      </span>
       <span className="row-who" title="Submitted by">
         {who(j.submitted_by)}
       </span>
-      <span className="row-started" title="Started">
-        {Number.isFinite(started) ? dateClock(started, now) : ""}
+      <span className="row-cost" title={j.usd_per_hour !== undefined ? `$${j.usd_per_hour.toFixed(2)}/h` : undefined}>
+        {cost}
       </span>
       <span className="row-when">
         {when(j, now)}
         {j.exit_code !== null && j.exit_code !== 0 ? `, exit ${j.exit_code}` : ""}
+      </span>
+      <State state={j.state} />
+      <span className="row-started" title="Started">
+        {Number.isFinite(started) ? dateClock(started, now) : ""}
       </span>
     </a>
   );
@@ -117,16 +117,16 @@ function ArrayRows({ id, jobs, now }: { id: number; jobs: JobRow[]; now: number 
             </span>
           </span>
         </span>
-        <State state={arrayState(jobs)} />
         <span className="row-backend">{backends}</span>
-        <span className="row-cost">{cost}</span>
         <span className="row-who" title="Submitted by">
           {people}
         </span>
+        <span className="row-cost">{cost}</span>
+        <span className="row-when">{open ? "Hide tasks" : "Show tasks"}</span>
+        <State state={arrayState(jobs)} />
         <span className="row-started" title="First task started">
           {arrayStart(jobs, now)}
         </span>
-        <span className="row-when">{open ? "Hide tasks" : "Show tasks"}</span>
       </button>
       {open && jobs.map((j) => <Row key={j.id} j={j} now={now} task />)}
     </>

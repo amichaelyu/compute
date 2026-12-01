@@ -2693,6 +2693,10 @@ header > .skel,
   .row-name {
     grid-column: 1 / 4;
   }
+  .row > .state {
+    grid-column: 4;
+    grid-row: 1;
+  }
   .row-id {
     flex-basis: 4.5rem;
   }
